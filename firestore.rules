@@ -1,0 +1,56 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{userId} {
+      function isOwner() {
+        return request.auth != null && request.auth.uid == userId;
+      }
+
+      function hasValidProfileDetails() {
+        return (!('fullName' in request.resource.data)
+            || (request.resource.data.fullName is string
+              && request.resource.data.fullName.size() > 0
+              && request.resource.data.fullName.size() <= 100))
+          && (!('phoneNumber' in request.resource.data)
+            || (request.resource.data.phoneNumber is string
+              && request.resource.data.phoneNumber.size() <= 20));
+      }
+
+      function hasValidProfileUpdates() {
+        let changedKeys = request.resource.data.diff(resource.data).affectedKeys();
+        return (!changedKeys.hasAny(['fullName'])
+            || (request.resource.data.fullName is string
+              && request.resource.data.fullName.size() > 0
+              && request.resource.data.fullName.size() <= 100))
+          && (!changedKeys.hasAny(['phoneNumber'])
+            || (request.resource.data.phoneNumber is string
+              && request.resource.data.phoneNumber.size() <= 20));
+      }
+
+      allow read: if isOwner();
+
+      allow create: if isOwner()
+        && request.resource.data.keys().hasOnly(['patientId', 'fullName', 'phoneNumber'])
+        && request.resource.data.patientId == 'LC-' + request.auth.uid
+        && hasValidProfileDetails();
+
+      allow update: if isOwner()
+        && (
+          (
+            !('patientId' in resource.data)
+            && request.resource.data.patientId == 'LC-' + request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['patientId'])
+          )
+          || (
+            'patientId' in resource.data
+            && request.resource.data.patientId == resource.data.patientId
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'phoneNumber'])
+            && hasValidProfileUpdates()
+          )
+        );
+
+      allow delete: if false;
+    }
+  }
+}
