@@ -1,37 +1,59 @@
+
 rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // =====================================
+    // USER PROFILE SECURITY
+    // =====================================
+
     match /users/{userId} {
+
       function isOwner() {
-        return request.auth != null && request.auth.uid == userId;
+        return request.auth != null
+          && request.auth.uid == userId;
       }
 
       function hasValidProfileDetails() {
         return (!('fullName' in request.resource.data)
-            || (request.resource.data.fullName is string
+            || (
+              request.resource.data.fullName is string
               && request.resource.data.fullName.size() > 0
-              && request.resource.data.fullName.size() <= 100))
+              && request.resource.data.fullName.size() <= 100
+            ))
           && (!('phoneNumber' in request.resource.data)
-            || (request.resource.data.phoneNumber is string
-              && request.resource.data.phoneNumber.size() <= 20));
+            || (
+              request.resource.data.phoneNumber is string
+              && request.resource.data.phoneNumber.size() <= 20
+            ));
       }
 
       function hasValidProfileUpdates() {
-        let changedKeys = request.resource.data.diff(resource.data).affectedKeys();
+        let changedKeys =
+          request.resource.data.diff(resource.data).affectedKeys();
+
         return (!changedKeys.hasAny(['fullName'])
-            || (request.resource.data.fullName is string
+            || (
+              request.resource.data.fullName is string
               && request.resource.data.fullName.size() > 0
-              && request.resource.data.fullName.size() <= 100))
+              && request.resource.data.fullName.size() <= 100
+            ))
           && (!changedKeys.hasAny(['phoneNumber'])
-            || (request.resource.data.phoneNumber is string
-              && request.resource.data.phoneNumber.size() <= 20));
+            || (
+              request.resource.data.phoneNumber is string
+              && request.resource.data.phoneNumber.size() <= 20
+            ));
       }
 
       allow read: if isOwner();
 
       allow create: if isOwner()
-        && request.resource.data.keys().hasOnly(['patientId', 'fullName', 'phoneNumber'])
+        && request.resource.data.keys().hasOnly([
+          'patientId',
+          'fullName',
+          'phoneNumber'
+        ])
         && request.resource.data.patientId == 'LC-' + request.auth.uid
         && hasValidProfileDetails();
 
@@ -40,17 +62,97 @@ service cloud.firestore {
           (
             !('patientId' in resource.data)
             && request.resource.data.patientId == 'LC-' + request.auth.uid
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['patientId'])
+            && request.resource.data.diff(resource.data)
+              .affectedKeys().hasOnly(['patientId'])
           )
-          || (
+          ||
+          (
             'patientId' in resource.data
             && request.resource.data.patientId == resource.data.patientId
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'phoneNumber'])
+            && request.resource.data.diff(resource.data)
+              .affectedKeys().hasOnly(['fullName', 'phoneNumber'])
             && hasValidProfileUpdates()
           )
         );
 
       allow delete: if false;
     }
+
+
+    // =====================================
+    // MEDICAL RECORD SECURITY
+    // =====================================
+
+    match /medicalRecords/{recordId} {
+
+      function isOwner() {
+        return request.auth != null
+          && request.auth.uid == resource.data.patientUid;
+      }
+
+      // Patients can read only their own records.
+      allow read: if isOwner();
+
+      // Patients can submit their own unverified records.
+      allow create: if request.auth != null
+
+        && request.resource.data.keys().hasAll([
+          'patientUid',
+          'title',
+          'category',
+          'doctorName',
+          'hospitalName',
+          'visitDate',
+          'diagnosis',
+          'submittedByUid',
+          'submittedByRole',
+          'verificationStatus',
+          'createdAt'
+        ])
+
+        && request.resource.data.keys().hasOnly([
+          'patientUid',
+          'title',
+          'category',
+          'doctorName',
+          'hospitalName',
+          'visitDate',
+          'diagnosis',
+          'submittedByUid',
+          'submittedByRole',
+          'verificationStatus',
+          'createdAt'
+        ])
+
+        && request.resource.data.patientUid == request.auth.uid
+        && request.resource.data.submittedByUid == request.auth.uid
+        && request.resource.data.submittedByRole == 'patient'
+        && request.resource.data.verificationStatus == 'unverified'
+
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 100
+
+        && request.resource.data.category is string
+        && request.resource.data.category.size() <= 50
+
+        && request.resource.data.doctorName is string
+        && request.resource.data.doctorName.size() <= 100
+
+        && request.resource.data.hospitalName is string
+        && request.resource.data.hospitalName.size() <= 150
+
+        && request.resource.data.visitDate is string
+        && request.resource.data.visitDate.size() == 10
+
+        && request.resource.data.diagnosis is string
+        && request.resource.data.diagnosis.size() <= 2000
+
+        && request.resource.data.createdAt == request.time;
+
+      // Patients cannot edit or delete submitted records.
+      allow update, delete: if false;
+    }
+
   }
 }
