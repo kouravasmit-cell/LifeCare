@@ -6,7 +6,18 @@ import {
   signOut,
   updateProfile,
 } from 'firebase/auth';
-import { doc, runTransaction, updateDoc } from 'firebase/firestore';
+import {
+  doc,
+  runTransaction,
+  updateDoc,
+} from 'firebase/firestore';
+
+import MedicalRecords from './components/MedicalRecords';
+
+import {
+  addMedicalRecord,
+  getMedicalRecords,
+} from './services/medicalRecordsService';
 import { auth, db } from './firebase/firebase';
 import './App.css';
 
@@ -108,7 +119,52 @@ function App() {
   const [messageType, setMessageType] = useState('error');
   const [dashboardNotice, setDashboardNotice] = useState('');
   const [loading, setLoading] = useState(false);
+  const [medicalRecords, setMedicalRecords] = useState([]);
+  const [recordsLoading, setRecordsLoading] = useState(false);
+  const [recordSaving, setRecordSaving] = useState(false);
+  const [recordsError, setRecordsError] = useState('');
 
+  useEffect(() => {
+    let isActive = true;
+
+    async function syncRecords() {
+      if (!currentUser) {
+        if (isActive) {
+          setMedicalRecords([]);
+          setRecordsError('');
+          setRecordsLoading(false);
+        }
+        return;
+      }
+
+      setRecordsLoading(true);
+      setRecordsError('');
+
+      try {
+        const records = await getMedicalRecords(currentUser);
+
+        if (isActive) {
+          setMedicalRecords(records);
+        }
+      } catch (error) {
+        console.error('Error loading medical records:', error);
+
+        if (isActive) {
+          setRecordsError('Unable to load medical records. Please try again.');
+        }
+      } finally {
+        if (isActive) {
+          setRecordsLoading(false);
+        }
+      }
+    }
+
+    syncRecords();
+
+    return () => {
+      isActive = false;
+    };
+  }, [currentUser]);
   useEffect(() => {
     let isActive = true;
     let authEvent = 0;
@@ -329,6 +385,24 @@ function App() {
       setMessage(getAuthErrorMessage(error));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleAddMedicalRecord = async (formData) => {
+    setRecordSaving(true);
+    setRecordsError('');
+
+    try {
+      await addMedicalRecord(currentUser, formData);
+      const updatedRecords = await getMedicalRecords(currentUser);
+      setMedicalRecords(updatedRecords);
+      return true;
+    } catch (error) {
+      console.error('Error adding medical record:', error);
+      setRecordsError('Unable to save medical record. Please try again.');
+      return false;
+    } finally {
+      setRecordSaving(false);
     }
   };
 
@@ -608,15 +682,18 @@ function App() {
             )}
 
             {activeSection === 'records' && (
-              <section className="content-panel empty-panel">
-                <span className="empty-icon" aria-hidden="true">▤</span>
-                <p className="section-kicker">MEDICAL RECORDS</p>
-                <h2>Your records will appear here</h2>
-                <p>
-                  There are no medical records in this dashboard. Record storage
-                  has not been connected yet.
-                </p>
-              </section>
+              <>
+                {recordsError && (
+                  <p className="records-error" role="alert">
+                    {recordsError}
+                  </p>
+                )}
+                <MedicalRecords
+                  records={medicalRecords}
+                  onAddRecord={handleAddMedicalRecord}
+                  loading={recordSaving || recordsLoading}
+                />
+              </>
             )}
 
             {activeSection === 'uploads' && (
