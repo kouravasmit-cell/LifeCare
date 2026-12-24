@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
@@ -20,6 +20,13 @@ import {
 } from './services/medicalRecordsService';
 import { auth, db } from './firebase/firebase';
 import './App.css';
+
+const INVALID_SESSION_AUTH_CODES = new Set([
+  'auth/invalid-refresh-token',
+  'auth/user-token-expired',
+  'auth/user-not-found',
+  'auth/user-disabled',
+]);
 
 const dashboardSections = [
   { id: 'overview', label: 'Overview', icon: '⌂' },
@@ -109,6 +116,8 @@ function App() {
   const [profileMessage, setProfileMessage] = useState('');
   const [profileMessageType, setProfileMessageType] = useState('error');
   const profileLoadVersion = useRef(0);
+  const activeProfileUidRef = useRef(null);
+  const profileSaveVersionRef = useRef(0);
   const [isRegistering, setIsRegistering] = useState(true);
   const [activeSection, setActiveSection] = useState('overview');
   const [name, setName] = useState('');
@@ -119,41 +128,100 @@ function App() {
   const [messageType, setMessageType] = useState('error');
   const [dashboardNotice, setDashboardNotice] = useState('');
   const [loading, setLoading] = useState(false);
-  const [medicalRecords, setMedicalRecords] = useState([]);
+  const [medicalRecordsState, setMedicalRecordsState] = useState({
+    ownerUid: null,
+    records: [],
+  });
   const [recordsLoading, setRecordsLoading] = useState(false);
   const [recordSaving, setRecordSaving] = useState(false);
   const [recordsError, setRecordsError] = useState('');
+  const activeRecordsUidRef = useRef(null);
+  const recordsRequestVersionRef = useRef(0);
+  const recordsAddVersionRef = useRef(0);
+
+  const currentUserUid = currentUser?.uid || null;
+  const visibleMedicalRecords =
+    currentUserUid && medicalRecordsState.ownerUid === currentUserUid
+      ? medicalRecordsState.records.filter(
+          (record) => record?.patientUid === currentUserUid,
+        )
+      : [];
+
+  const resetRecordsForUid = useCallback((nextUid, nextLoading) => {
+    activeRecordsUidRef.current = nextUid;
+    recordsRequestVersionRef.current += 1;
+    recordsAddVersionRef.current += 1;
+    setMedicalRecordsState({ ownerUid: null, records: [] });
+    setRecordsError('');
+    setRecordSaving(false);
+    setRecordsLoading(nextLoading);
+  }, []);
+
+  const resetProfileForUid = useCallback((nextUid) => {
+    activeProfileUidRef.current = nextUid;
+    profileLoadVersion.current += 1;
+    profileSaveVersionRef.current += 1;
+    setPatientId('');
+    setPatientProfileError('');
+    setProfileDetails({ fullName: '', phoneNumber: '' });
+    setProfileDraft({ fullName: '', phoneNumber: '' });
+    setIsEditingProfile(false);
+    setProfileSaving(false);
+    setProfileMessage('');
+    setProfileMessageType('error');
+    return profileLoadVersion.current;
+  }, []);
 
   useEffect(() => {
     let isActive = true;
+    const targetUid = currentUser?.uid || null;
+    activeRecordsUidRef.current = targetUid;
+    const requestVersion = ++recordsRequestVersionRef.current;
 
     async function syncRecords() {
-      if (!currentUser) {
+      if (!currentUser || !targetUid) {
         if (isActive) {
-          setMedicalRecords([]);
+          setMedicalRecordsState({ ownerUid: null, records: [] });
           setRecordsError('');
           setRecordsLoading(false);
         }
         return;
       }
 
+      setMedicalRecordsState((current) =>
+        current.ownerUid === targetUid
+          ? current
+          : { ownerUid: null, records: [] },
+      );
       setRecordsLoading(true);
       setRecordsError('');
 
       try {
         const records = await getMedicalRecords(currentUser);
 
-        if (isActive) {
-          setMedicalRecords(records);
+        if (
+          isActive &&
+          activeRecordsUidRef.current === targetUid &&
+          recordsRequestVersionRef.current === requestVersion
+        ) {
+          setMedicalRecordsState({
+            ownerUid: targetUid,
+            records,
+          });
         }
       } catch (error) {
         console.error('Error loading medical records:', error);
 
-        if (isActive) {
+        if (
+          isActive &&
+          activeRecordsUidRef.current === targetUid &&
+          recordsRequestVersionRef.current === requestVersion
+        ) {
+          setMedicalRecordsState({ ownerUid: null, records: [] });
           setRecordsError('Unable to load medical records. Please try again.');
         }
       } finally {
-        if (isActive) {
+        if (isActive && activeRecordsUidRef.current === targetUid) {
           setRecordsLoading(false);
         }
       }
@@ -179,27 +247,59 @@ function App() {
       hasReceivedAuthState = true;
       lastUserUid = nextUserUid;
       const currentEvent = ++authEvent;
-      const currentProfileEvent = ++profileLoadVersion.current;
-      setCurrentUser(user);
-      setPatientId('');
-      setPatientProfileError('');
-      setProfileDetails({ fullName: '', phoneNumber: '' });
-      setProfileDraft({ fullName: '', phoneNumber: '' });
-      setIsEditingProfile(false);
-      setProfileMessage('');
+      resetRecordsForUid(nextUserUid, Boolean(user));
+      const currentProfileEvent = resetProfileForUid(nextUserUid);
 
       if (!user) {
+        setCurrentUser(null);
         setAuthLoading(false);
         return;
       }
 
       setAuthLoading(true);
+      if (typeof user.getIdToken === 'function') {
+        try {
+          await user.getIdToken();
+        } catch (error) {
+          if (
+            !isActive ||
+            currentEvent !== authEvent ||
+            currentProfileEvent !== profileLoadVersion.current
+          ) {
+            return;
+          }
+
+          if (INVALID_SESSION_AUTH_CODES.has(error?.code)) {
+            resetRecordsForUid(null, false);
+            resetProfileForUid(null);
+            setCurrentUser(null);
+            setAuthLoading(false);
+            try {
+              await signOut(auth);
+            } catch {
+              // Keep the UI signed out even if clearing the stale session fails.
+            }
+            return;
+          }
+        }
+
+        if (
+          !isActive ||
+          currentEvent !== authEvent ||
+          currentProfileEvent !== profileLoadVersion.current
+        ) {
+          return;
+        }
+      }
+
+      setCurrentUser(user);
       try {
         const profile = await ensurePatientProfile(user);
         if (
           isActive &&
           currentEvent === authEvent &&
-          currentProfileEvent === profileLoadVersion.current
+          currentProfileEvent === profileLoadVersion.current &&
+          activeProfileUidRef.current === nextUserUid
         ) {
           setPatientId(profile.patientId);
           setProfileDetails({
@@ -216,7 +316,8 @@ function App() {
         if (
           isActive &&
           currentEvent === authEvent &&
-          currentProfileEvent === profileLoadVersion.current
+          currentProfileEvent === profileLoadVersion.current &&
+          activeProfileUidRef.current === nextUserUid
         ) {
           setPatientProfileError(
             'We could not load your Patient ID. Check your connection or contact support.',
@@ -226,7 +327,8 @@ function App() {
         if (
           isActive &&
           currentEvent === authEvent &&
-          currentProfileEvent === profileLoadVersion.current
+          currentProfileEvent === profileLoadVersion.current &&
+          activeProfileUidRef.current === nextUserUid
         ) {
           setAuthLoading(false);
         }
@@ -237,7 +339,7 @@ function App() {
       isActive = false;
       unsubscribe();
     };
-  }, []);
+  }, [resetRecordsForUid, resetProfileForUid]);
 
   const switchMode = () => {
     setIsRegistering((currentMode) => !currentMode);
@@ -294,19 +396,47 @@ function App() {
       return;
     }
 
+    const targetUser = currentUser;
+    const targetUid = targetUser?.uid || null;
+    if (!targetUser || !targetUid) {
+      setProfileMessageType('error');
+      setProfileMessage('You do not have permission to update this profile.');
+      return;
+    }
+
+    const saveVersion = ++profileSaveVersionRef.current;
+
     try {
       setProfileSaving(true);
-      const profileRef = doc(db, 'users', currentUser.uid);
+      const profileRef = doc(db, 'users', targetUid);
       await updateDoc(profileRef, updates);
+
+      if (
+        activeProfileUidRef.current !== targetUid ||
+        profileSaveVersionRef.current !== saveVersion
+      ) {
+        return;
+      }
+
       setProfileDetails((currentDetails) => ({ ...currentDetails, ...updates }));
       setProfileMessageType('success');
       setProfileMessage('Your profile has been saved.');
       setIsEditingProfile(false);
     } catch (error) {
-      setProfileMessageType('error');
-      setProfileMessage(getProfileErrorMessage(error));
+      if (
+        activeProfileUidRef.current === targetUid &&
+        profileSaveVersionRef.current === saveVersion
+      ) {
+        setProfileMessageType('error');
+        setProfileMessage(getProfileErrorMessage(error));
+      }
     } finally {
-      setProfileSaving(false);
+      if (
+        activeProfileUidRef.current === targetUid &&
+        profileSaveVersionRef.current === saveVersion
+      ) {
+        setProfileSaving(false);
+      }
     }
   };
 
@@ -370,6 +500,14 @@ function App() {
             typeof profile.phoneNumber === 'string' ? profile.phoneNumber : '',
         });
         setAuthLoading(false);
+        if (activeProfileUidRef.current !== result.user.uid) {
+          activeProfileUidRef.current = result.user.uid;
+          profileSaveVersionRef.current += 1;
+          setProfileSaving(false);
+        }
+        if (activeRecordsUidRef.current !== result.user.uid) {
+          resetRecordsForUid(result.user.uid, true);
+        }
         setCurrentUser(result.user);
         setActiveSection('overview');
         setName('');
@@ -389,32 +527,76 @@ function App() {
   };
 
   const handleAddMedicalRecord = async (formData) => {
+    const targetUser = currentUser;
+    const targetUid = targetUser?.uid || null;
+
+    if (!targetUser || !targetUid) {
+      setRecordsError('Unable to save medical record. Please try again.');
+      return false;
+    }
+
+    const requestVersion = ++recordsRequestVersionRef.current;
+    const addRequestVersion = ++recordsAddVersionRef.current;
     setRecordSaving(true);
     setRecordsError('');
 
     try {
-      await addMedicalRecord(currentUser, formData);
-      const updatedRecords = await getMedicalRecords(currentUser);
-      setMedicalRecords(updatedRecords);
+      await addMedicalRecord(targetUser, formData);
+
+      if (
+        activeRecordsUidRef.current !== targetUid ||
+        recordsRequestVersionRef.current !== requestVersion
+      ) {
+        return false;
+      }
+
+      const updatedRecords = await getMedicalRecords(targetUser);
+
+      if (
+        activeRecordsUidRef.current !== targetUid ||
+        recordsRequestVersionRef.current !== requestVersion
+      ) {
+        return false;
+      }
+
+      setMedicalRecordsState({
+        ownerUid: targetUid,
+        records: updatedRecords,
+      });
       return true;
     } catch (error) {
       console.error('Error adding medical record:', error);
-      setRecordsError('Unable to save medical record. Please try again.');
+
+      if (
+        activeRecordsUidRef.current === targetUid &&
+        recordsRequestVersionRef.current === requestVersion
+      ) {
+        setRecordsError('Unable to save medical record. Please try again.');
+      }
       return false;
     } finally {
-      setRecordSaving(false);
+      if (
+        activeRecordsUidRef.current === targetUid &&
+        recordsAddVersionRef.current === addRequestVersion
+      ) {
+        setRecordSaving(false);
+      }
     }
   };
 
   const handleLogout = async () => {
     try {
       await signOut(auth);
-      setDashboardNotice('');
-      setIsRegistering(false);
-      setActiveSection('overview');
-      setMessage('');
-      setEmail('');
-      setPassword('');
+      if (!auth.currentUser) {
+        resetRecordsForUid(null, false);
+        resetProfileForUid(null);
+        setDashboardNotice('');
+        setIsRegistering(false);
+        setActiveSection('overview');
+        setMessage('');
+        setEmail('');
+        setPassword('');
+      }
     } catch {
       setDashboardNotice('We could not log you out. Please try again.');
     }
@@ -689,7 +871,8 @@ function App() {
                   </p>
                 )}
                 <MedicalRecords
-                  records={medicalRecords}
+                  key={currentUserUid}
+                  records={visibleMedicalRecords}
                   onAddRecord={handleAddMedicalRecord}
                   loading={recordSaving || recordsLoading}
                 />
