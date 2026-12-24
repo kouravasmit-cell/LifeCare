@@ -4,176 +4,75 @@
 
 LifeCare is a Lifelong Digital Healthcare Record Management System designed to maintain an individual's medical history throughout their lifetime.
 
-The project aims to provide a centralized platform for managing personal healthcare information, with a foundation for secure access and future healthcare record management.
+The current implementation delivers the **Patient Portal** (patient registration, login, profile management with a Patient ID, and patient-submitted unverified medical records) backed by Firebase Authentication and Cloud Firestore, with full local development support via the Firebase Local Emulator Suite.
 
 ## 2. Technology Stack
 
 ### Frontend
-
 - React 19
 - Vite 8
 - JavaScript (JSX)
 - CSS
 
-### Backend Services
+### Backend & Local Development Services
+LifeCare currently communicates directly from the React frontend to Firebase services via the Firebase JS SDK. A Node.js Cloud Functions backend is planned for future Doctor Portal workflows and is not yet implemented.
 
-LifeCare currently uses Firebase services directly from the React frontend. A separate Node.js or Express backend is not currently implemented.
-
-- Firebase Authentication
-- Firebase Cloud Firestore
-- Firebase JavaScript SDK
+- Firebase Authentication (Email/Password)
+- Cloud Firestore
+- Firebase JavaScript SDK (`v13.5.0`)
+- Firebase Local Emulator Suite (`auth` on `127.0.0.1:9099`, `firestore` on `127.0.0.1:8080`, Emulator UI on `127.0.0.1:4000`)
 
 ## 3. System Architecture
 
-The application follows a client-to-Firebase architecture.
+The application currently follows a client-to-Firebase architecture, with environment-gated local emulator routing during development:
 
-The React frontend communicates directly with Firebase services using the Firebase JavaScript SDK.
+- **Development (`import.meta.env.DEV === true`):** `frontend/src/firebase/firebase.js` initializes the Firebase app once (`getApps()`) and connects `auth` (`127.0.0.1:9099`) and `db` (`127.0.0.1:8080`) using HMR-safe guards. Test data stays strictly in local emulators.
+- **Production Builds (`import.meta.env.DEV === false`):** Emulator connection code is excluded from the built bundle (`frontend/dist/`), targeting Firebase project `lifecare-b546d`.
 
-### Architecture Components
+### Current Modules
+1. **Authentication & Session Layer (`frontend/src/App.jsx`):** Handles registration, login, logout, validation, error mapping, and `onAuthStateChanged` session restoration.
+2. **Patient Profile Management (`frontend/src/App.jsx`):** Runs a Firestore transaction (`ensurePatientProfile`) on `users/{uid}` to generate/preserve `patientId` (`LC-<uid>`) and manage `fullName` and `phoneNumber`.
+3. **Medical Records Module (`frontend/src/components/MedicalRecords.jsx`, `frontend/src/services/medicalRecordsService.js`):** Allows signed-in patients to submit unverified medical records and view their history ordered by `createdAt` descending.
+4. **Placeholder Dashboard Sections (`frontend/src/App.jsx`):** `Upload Reports` and `Doctor Information` are UI placeholders only.
 
-1. **User Interface:** Provides registration, login, dashboard navigation and profile management.
-2. **React Application:** Manages application state, authentication events, dashboard sections and profile operations.
-3. **Firebase Authentication:** Handles user registration, login, logout and authentication-state monitoring.
-4. **Cloud Firestore:** Stores user profile information and Patient IDs.
-5. **Firestore Security Rules:** Enforce authenticated ownership and validate permitted profile operations.
+## 4. Database Architecture (Cloud Firestore)
 
-### Architecture Flow
+### Collection: `users`
+- **Document ID:** Firebase Auth `uid`
+- **Fields:** `patientId` (`LC-<uid>`), `fullName`, `phoneNumber`
 
-```text
-              User
-                |
-                v
-       React Frontend (Vite)
-                |
-                v
-       Firebase JavaScript SDK
-                |
-          +-----+------+
-          |            |
-          v            v
-   Firebase Auth   Cloud Firestore
-          |            |
-          v            v
-   User Identity   User Profiles
-                       |
-                       v
-                Firestore Rules
-```
+### Collection: `medicalRecords`
+- **Document ID:** Auto-generated
+- **Fields:**
+  - `patientUid`: Owner patient's Firebase Auth `uid`
+  - `title`: Record title (1–100 chars)
+  - `category`: Record category (`<= 50` chars)
+  - `doctorName`: Free-text clinician name (`<= 100` chars)
+  - `hospitalName`: Free-text facility name (`<= 150` chars)
+  - `visitDate`: `YYYY-MM-DD` string (10 chars)
+  - `diagnosis`: Diagnosis or notes (`<= 2000` chars)
+  - `submittedByUid`: Submitter's `uid`
+  - `submittedByRole`: `"patient"`
+  - `verificationStatus`: `"unverified"`
+  - `createdAt`: Firestore server timestamp (`request.time`)
+- **Composite Index (`firestore.indexes.json`):** `medicalRecords` (`patientUid` `ASCENDING`, `createdAt` `DESCENDING`).
 
-## 4. Application Flow
+## 5. Current Security Baseline (`firestore.rules`)
 
-### Registration Flow
+### `users/{userId}`
+- Authenticated ownership required (`request.auth != null && request.auth.uid == userId`).
+- Users can read, create (exact allowed keys and `patientId == 'LC-' + request.auth.uid`), and update only `fullName` and `phoneNumber` (with immutable `patientId`).
+- Deletion is disabled (`allow delete: if false;`).
 
-1. User enters their name, email and password.
-2. Firebase Authentication creates a new user account.
-3. The application updates the Firebase Auth display name.
-4. A Firestore transaction creates or retrieves the user's profile.
-5. A Patient ID is generated using the Firebase Authentication UID if one does not already exist.
-6. The user enters the dashboard.
+### `medicalRecords/{recordId}`
+- Patients can read only records where `resource.data.patientUid == request.auth.uid`.
+- Patients can create records only with all required keys, `patientUid == request.auth.uid`, `submittedByUid == request.auth.uid`, `submittedByRole == 'patient'`, `verificationStatus == 'unverified'`, validated field types/lengths, and `createdAt == request.time`.
+- Client updates and deletions are disabled (`allow update, delete: if false;`), preventing patients from altering submitted records or spoofing verified status.
 
-### Login Flow
+## 6. Planned Architecture Enhancements (Not Yet Implemented)
 
-1. User enters their email and password.
-2. Firebase Authentication verifies the credentials.
-3. The application monitors authentication state using `onAuthStateChanged`.
-4. The existing Firestore profile and Patient ID are retrieved or ensured.
-5. The dashboard is displayed.
-
-### Profile Management Flow
-
-1. User opens My Profile.
-2. The application displays profile information.
-3. User can update their full name and phone number.
-4. The application validates the entered information.
-5. Updated information is saved to Firestore.
-6. Firestore security rules validate the update.
-
-## 5. Database Architecture
-
-**Database:** Cloud Firestore
-
-### Current Collection: `users`
-
-**Document ID:** Firebase Authentication UID
-
-Current profile fields:
-
-| Field       | Description                |
-| ----------- | -------------------------- |
-| patientId   | Unique LifeCare Patient ID |
-| fullName    | User's full name           |
-| phoneNumber | User's phone number        |
-
-### Patient ID Format
-
-`LC-{Firebase Authentication UID}`
-
-The Patient ID is generated using the authenticated user's unique Firebase UID. Existing valid Patient IDs are retained when the user logs in again.
-
-## 6. Security Architecture
-
-LifeCare currently uses Firebase Authentication and Cloud Firestore Security Rules.
-
-The existing Firestore rules provide the following protections for the `users/{userId}` collection:
-
-- Authentication is required for profile access.
-- Users can read only their own profile.
-- Users can create only their own profile.
-- Patient IDs must match `LC-` followed by the authenticated user's UID.
-- Existing Patient IDs cannot be changed through normal profile updates.
-- Profile creation accepts only the permitted profile fields.
-- Profile updates are restricted to `fullName` and `phoneNumber`.
-- Profile field types and lengths are validated.
-- Direct profile document deletion is disabled.
-
-Additional frontend validation is used for profile input, including phone-number format checks.
-
-**Current security scope:** These rules protect the user profile collection. Security rules for future medical records, doctor information and file storage have not yet been implemented.
-
-## 7. Current Modules
-
-### Implemented
-
-- User registration
-- User login and logout
-- Firebase authentication-state monitoring
-- Patient ID generation
-- Patient ID persistence after login
-- User profile display
-- Profile editing
-- Dashboard navigation
-
-### Present as Dashboard Placeholders
-
-- Medical Records
-- Upload Reports
-- Doctor Information
-
-These sections currently display placeholder content. They do not yet provide actual medical record storage, file uploads or doctor management.
-
-## 8. Future Architecture Enhancements
-
-Planned enhancements include:
-
-- Medical record management
-- Secure medical report uploads
-- Doctor information management
-- Doctor dashboard
-- Role-based access control
-- Parental account permissions
-- Controlled medical record sharing
-- Additional Firestore collections and security rules
-- Firebase Storage integration for medical documents
-
-These features will be implemented in future development phases with appropriate access controls and data protection.
-
-## 9. Project Structure
-
-Current relevant frontend structure:
-
-```text
-LifeCare/
-|
-|-- docs/
-|   |-- architecture
-```
+- **Role Isolation & Routing:** Separate `AuthContext` and client routes (`/patient/*` vs. `/doctor/*`), gating `ensurePatientProfile` so doctor accounts do not create patient profiles.
+- **Doctor Verification & Custom Claims:** Server-side doctor credential verification assigning Firebase Auth custom claims via Node.js Cloud Functions + Firebase Admin SDK.
+- **Explicit Patient Consent:** Revocable, time-limited `accessGrants` controlling which doctor can view/add/verify specific patient records.
+- **Secure Backend Authorization & Audit Logging:** Node.js Cloud Functions mediating doctor PHI reads, verified record creation, patient-record verification, and append-only `auditLogs`.
+- **File Uploads & Bundle Optimization:** Firebase Storage (`storage.rules`) for `Upload Reports` and Vite code-splitting to address the ~827 KB single-chunk bundle warning.

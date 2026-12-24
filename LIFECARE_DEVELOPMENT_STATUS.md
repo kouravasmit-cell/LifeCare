@@ -4,50 +4,50 @@
 **Frontend Directory:** `C:\Users\asmit\LifeCare\frontend`  
 **Firebase Project ID:** `lifecare-b546d`
 
-## Completed
+## Completed and Tested (Local Emulators)
 
-- React + Vite setup.
-- Firebase Authentication.
-- Registration and login.
-- Patient profile management.
-- Patient ID generation.
-- Firestore security rules published.
-- Medical Records component (`frontend/src/components/MedicalRecords.jsx`).
-- Medical record save and retrieval service (`frontend/src/services/medicalRecordsService.js`).
-- Automatic medical record loading (loaded on sign-in, cleared on sign-out, guarded against unmounted state updates).
-- Patient-submitted unverified record status (`submittedByRole: "patient"`, `verificationStatus: "unverified"`, displayed as `Unverified – Patient Submitted`).
-- Responsive medical records interface (`frontend/src/App.css`).
-- ESLint passed (`npm.cmd run lint`).
-- Production build succeeded (`npm.cmd run build`).
+- React 19 + Vite 8 + JavaScript frontend setup.
+- Singleton/HMR-safe Firebase initialization in `frontend/src/firebase/firebase.js` with development-only connections to local Auth (`127.0.0.1:9099`) and Firestore (`127.0.0.1:8080`) emulators.
+- Local Firebase Emulator Suite configuration (`firebase.json`, `.firebaserc`, `firestore.indexes.json`) with Auth (`9099`), Firestore (`8080`), and Emulator UI (`4000`).
+- Patient registration, login, logout, and authentication persistence across browser page refreshes (verified against local Auth Emulator).
+- Patient profile creation (`LC-<uid>` Patient ID), profile editing (`fullName`, `phoneNumber`), and persistence across reloads (verified against local Firestore Emulator).
+- Medical Records component (`frontend/src/components/MedicalRecords.jsx`) and service (`frontend/src/services/medicalRecordsService.js`) with patient-submitted `unverified` records (`submittedByRole: "patient"`, `verificationStatus: "unverified"`).
+- Composite Firestore index definition (`firestore.indexes.json`: `medicalRecords` on `patientUid` ASC, `createdAt` DESC) verified with local Firestore queries.
+- Firestore security rules (`firestore.rules`) covering both `users/{userId}` and `medicalRecords/{recordId}`:
+  - Enforces patient-level read/create isolation (`request.auth.uid`).
+  - Blocks client updates and deletes on `medicalRecords` (`allow update, delete: if false;`).
+  - Rejects client attempts to spoof `submittedByRole: "doctor"` or `verificationStatus: "verified"`.
+- ESLint (`npm.cmd run lint`) and production build (`npm.cmd run build`) passing; production bundle verified free of local emulator endpoints.
 
-## Pending Verification
+## Known Limitations & Technical Debt
 
-- Live Firebase login and registration.
-- Live Firestore record creation.
-- Record persistence after refresh.
-- Composite Firestore index if required (`medicalRecords`: `patientUid` Ascending, `createdAt` Descending).
-- Patient data isolation testing (verifying signed-in users can only read and create their own `unverified` records).
+- **Large Frontend Bundle Warning:** `npm.cmd run build` emits a non-blocking Rollup/Vite chunk-size warning (~827 KB JS bundle, above the 500 KB threshold) because Firebase SDK modules are currently bundled into a single chunk without code-splitting.
+- **Placeholder UI Tabs:** `Upload Reports` and `Doctor Information` sections in `frontend/src/App.jsx` remain UI placeholders.
+- **Hardcoded Record Status Label:** `frontend/src/components/MedicalRecords.jsx` currently renders `"Unverified – Patient Submitted"` statically on record cards and will need dynamic status rendering when doctor-verified records are added.
+- **Implicit Patient Profile Provisioning:** `onAuthStateChanged` in `frontend/src/App.jsx` automatically ensures a `users/{uid}` patient profile on any sign-in; this will need role-aware gating before introducing doctor accounts.
+- **Production Rules/Index Deployment Pending:** Local `firestore.rules` and `firestore.indexes.json` have been verified against the local emulators; production Firebase deployment has not been performed.
 
-## Future Development
+## Planned / Unimplemented Features
 
-- Doctor authentication.
-- Hospital accounts.
-- Provider-submitted verified medical records.
-- Medical report file uploads.
-- Parent and child account management.
-- Patient record-sharing authorization.
-- Additional security and privacy testing.
+- Doctor Portal UI and role-based routing (`AuthContext` + `react-router-dom`).
+- Doctor authentication and server-side verification (Firebase Auth custom claims via Node.js Cloud Functions + Admin SDK).
+- Explicit, revocable, time-limited patient consent grants for doctor access.
+- Provider-submitted and verified medical records.
+- Backend authorization and PHI access audit logging.
+- Medical report file uploads (Firebase Storage + `storage.rules`).
 
-## Handover Notes for Next Session
+## Quick Start for Local Development (Windows PowerShell)
 
-### Working Tree Files (Not Committed)
-- Modified: `frontend/src/App.jsx`, `frontend/src/App.css`, `README.md`
-- Untracked: `frontend/src/components/MedicalRecords.jsx`, `frontend/src/services/medicalRecordsService.js`, `LIFECARE_DEVELOPMENT_STATUS.md`
+**Terminal 1 — Firebase Emulators:**
+```powershell
+cd C:\Users\asmit\LifeCare
+firebase.cmd emulators:start --only auth,firestore
+```
 
-### Quick Start for Next Session
+**Terminal 2 — Vite Frontend:**
 ```powershell
 cd C:\Users\asmit\LifeCare\frontend
 npm.cmd run dev
 ```
 
-Open the local Vite URL in the browser, test registration/login with a dummy patient account, add a dummy medical record, refresh the page to confirm Firestore persistence, and check the browser console for any Firestore composite index creation link if prompted.
+Emulator UI is available at `http://127.0.0.1:4000/`.

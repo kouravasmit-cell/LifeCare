@@ -1,93 +1,93 @@
 # LifeCare
 
-LifeCare is a personal digital healthcare record management web application designed to help patients organize their profile information and maintain a centralized history of medical records.
+LifeCare is a lifelong digital healthcare record management web application designed to help patients organize their profile information and maintain a centralized history of medical records.
 
 ## Project Overview
 
-The current LifeCare frontend provides patient registration, authentication, personal profile management with a persistent Patient ID, and patient-submitted medical record tracking backed by Firebase Authentication and Cloud Firestore.
+The current LifeCare application provides a Patient Portal supporting account registration and login, personal profile management with a persistent Patient ID, and patient-submitted medical record tracking backed by Firebase Authentication and Cloud Firestore.
 
-## Technologies Used
+## Technology Stack
 
 - **Frontend:** React 19, Vite 8, JavaScript (JSX), CSS
 - **Authentication:** Firebase Authentication (Email/Password)
 - **Database:** Cloud Firestore
-- **Tooling:** ESLint
+- **Local Development Tools:** Firebase Local Emulator Suite (Auth & Firestore), ESLint
 
-## Implemented Functionality
+## Implemented Features
 
-### Authentication
-- Email and password account registration and login (`createUserWithEmailAndPassword`, `signInWithEmailAndPassword`).
-- Session state tracking via `onAuthStateChanged`.
-- User logout via `signOut`.
-- Form validation and user-friendly authentication error messages.
+### Patient Registration and Login
+- Email and password registration and login (`createUserWithEmailAndPassword`, `signInWithEmailAndPassword`).
+- Persistent authentication state via `onAuthStateChanged` and logout via `signOut`.
+- Client-side validation and user-friendly authentication error handling.
 
-### Patient Profile Management
-- Automatic Patient ID generation (`LC-{uid}`) on first sign-in or registration using a Firestore transaction on the `users/{uid}` document.
-- Profile viewing and editing for `fullName` and `phoneNumber` with client-side validation and Firestore persistence.
+### Patient Profile and Patient ID
+- Automatic Patient ID generation (`LC-<uid>`) in `users/{uid}` on first sign-in or registration using a Firestore transaction.
+- Profile viewing and editing for `fullName` and `phoneNumber` with client-side validation and Firestore rules enforcement.
 
-### Medical Records
-- Dedicated **Medical Records** dashboard section (`MedicalRecords` component).
-- Automatic loading of the signed-in patient's medical records when authenticated, and automatic state clearing on sign-out.
+### Patient Medical-Record Submission, Listing, and Persistence
+- **Medical Records** dashboard section (`MedicalRecords` component and `medicalRecordsService.js`).
 - **+ Add Record** form supporting record title, category (`Laboratory Report`, `Prescription`, `Radiology & Scans`, `Consultation`, `Vaccination`, `Other`), doctor name, hospital name, visit date, and diagnosis/notes.
-- Responsive card-based record list with loading states, error alerts, and empty-state feedback.
+- Automatic loading of the signed-in patient's records (`where('patientUid', '==', user.uid)` ordered by `createdAt` descending), clearing on sign-out, and persistence across page reloads.
 
-## Firestore Integration
+### Patient-Level Data Isolation
+- Firestore Security Rules (`firestore.rules`) isolate `users/{userId}` and `medicalRecords/{recordId}` by authenticated `request.auth.uid`.
+- Patients can read and create only their own records; updating or deleting submitted medical records is disabled (`allow update, delete: if false;`).
 
-- **Project ID:** `lifecare-b546d`
-- **`users` collection:** Stores patient profile documents keyed by the authenticated user's UID (`patientId`, `fullName`, `phoneNumber`).
-- **`medicalRecords` collection:** Stores patient-submitted medical records with:
-  - `patientUid`: Authenticated user's UID
-  - `submittedByUid`: Authenticated user's UID
-  - `submittedByRole`: `'patient'`
-  - `verificationStatus`: `'unverified'`
-  - `createdAt`: Firestore `serverTimestamp()`
-- Records are queried per authenticated user (`where('patientUid', '==', user.uid)`) ordered by `createdAt` descending.
-- **Composite Index Note:** Because the `medicalRecords` query filters by `patientUid` and orders by `createdAt` descending, Cloud Firestore may require a composite index (`patientUid` Ascending, `createdAt` Descending). If it has not been created yet, Firestore will log a `failed-precondition` error in the browser console with a direct link to create the index in Firebase Console.
+## Verification Limitations
 
-## Current Verification Limitations
+- All records submitted through the current Patient Portal are strictly marked `submittedByRole: 'patient'` and `verificationStatus: 'unverified'` (`Unverified – Patient Submitted`).
+- Patients cannot mark records as verified, and doctor/provider record verification is not yet implemented.
 
-- All records submitted through the current interface are strictly marked as `submittedByRole: 'patient'` and `verificationStatus: 'unverified'`.
-- Every record card displays `Unverified – Patient Submitted`.
-- Patient-submitted records cannot be marked as verified from the client application.
-
-## Getting Started Locally
+## Local Development Setup (Windows PowerShell)
 
 ### Prerequisites
 - Node.js (LTS recommended) and npm
+- Firebase CLI (`firebase-tools`) and Java JDK (required by the local Firestore Emulator)
 
-### Install Dependencies
-```bash
-cd frontend
-npm install
-```
-
-### Start the Frontend Development Server
-```bash
-cd frontend
-npm run dev
-```
-
-On Windows PowerShell, you can use `npm.cmd`:
+### 1. Install Frontend Dependencies
 ```powershell
-cd frontend
+cd C:\Users\asmit\LifeCare\frontend
+npm.cmd install
+```
+
+### 2. Local Firebase Emulator Setup
+Local emulator settings are defined in `firebase.json`, `.firebaserc`, `firestore.rules`, and `firestore.indexes.json`:
+- **Auth Emulator:** `127.0.0.1:9099`
+- **Firestore Emulator:** `127.0.0.1:8080`
+- **Emulator UI:** `http://127.0.0.1:4000/`
+
+In development mode (`import.meta.env.DEV`), `frontend/src/firebase/firebase.js` connects exclusively to the local Auth and Firestore emulators. **Emulator data is completely local and separate from production Firebase**—test accounts and records created while running `npm.cmd run dev` never touch production Firebase users or Firestore data. Production builds (`npm.cmd run build`) do not include emulator connections.
+
+### 3. Start Emulators and Frontend in Separate Terminals
+
+**Terminal 1 — Start Firebase Emulators (from project root):**
+```powershell
+cd C:\Users\asmit\LifeCare
+firebase.cmd emulators:start --only auth,firestore
+```
+
+**Terminal 2 — Start Vite Development Server (from `frontend`):**
+```powershell
+cd C:\Users\asmit\LifeCare\frontend
 npm.cmd run dev
 ```
 
-### Lint and Production Build
-```bash
-cd frontend
-npm run lint
-npm run build
+Open the local Vite URL printed in Terminal 2 to use the app, and open `http://127.0.0.1:4000/` to inspect local Auth users and Firestore documents.
+
+### 4. Lint and Production Build
+```powershell
+cd C:\Users\asmit\LifeCare\frontend
+npm.cmd run lint
+npm.cmd run build
 ```
 
-## Current Project Limitations
+> Note: Do not use `npm.cmd run preview` to test local emulator behavior—`vite preview` serves the production build, which does not connect to local emulators.
 
-- **Placeholder Dashboard Sections:** **Upload Reports** and **Doctor Information** are currently UI placeholders only.
-- **Not Yet Implemented:**
-  - Doctor authentication and doctor portals
-  - Hospital accounts
-  - Provider-submitted or verified medical records
-  - Medical report file uploads (no Firebase Storage upload integration yet)
-  - Parent/child account management or patient record-sharing authorization
-- **Local Rules File vs. Published Rules:** The local `firestore.rules` file in the repository currently defines rules only for `users/{userId}`, while `medicalRecords` rules are managed as published in Firebase Console.
-- **Live End-to-End Verification:** Automated linting and production builds pass, while live Firebase registration/login, Firestore record persistence, composite index verification, and multi-user isolation testing remain to be verified interactively against Firebase.
+## Planned Features (Not Yet Implemented)
+
+- Doctor Portal and doctor authentication/verification workflows
+- Provider-submitted and clinically verified medical records
+- Explicit, revocable patient consent and time-limited record-sharing grants
+- Secure backend authorization (Node.js Cloud Functions + Firebase Admin SDK) and PHI access audit logs
+- Medical report file uploads (`Upload Reports` is currently a UI placeholder)
+- Connected doctor directory (`Doctor Information` is currently a UI placeholder)
