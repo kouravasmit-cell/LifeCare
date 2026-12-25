@@ -1,4 +1,5 @@
 import { StrictMode } from 'react';
+import { createBrowserRouter, createMemoryRouter } from 'react-router-dom';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -43,6 +44,7 @@ vi.mock('./services/medicalRecordsService', () => ({
 
 import { AuthProvider } from './context/AuthContext.jsx';
 import { useAuth } from './hooks/useAuth.js';
+import { appRoutes } from './routes/appRoutes.jsx';
 import App from './App.jsx';
 
 const patientA = {
@@ -116,28 +118,43 @@ function emitAuthState(user) {
   }
 }
 
-function renderApp() {
+function renderApp(initialPath = '/') {
+  const router = createMemoryRouter(appRoutes, {
+    initialEntries: [initialPath],
+  });
   return render(
     <StrictMode>
       <AuthProvider>
-        <App />
+        <App router={router} />
       </AuthProvider>
     </StrictMode>,
   );
+}
+
+function renderMemoryApp(initialEntries = ['/']) {
+  const router = createMemoryRouter(appRoutes, { initialEntries });
+  const utils = render(
+    <StrictMode>
+      <AuthProvider>
+        <App router={router} />
+      </AuthProvider>
+    </StrictMode>,
+  );
+  return { ...utils, router };
 }
 
 async function openMedicalRecordsSection() {
   const nav = await screen.findByRole('navigation', {
     name: 'Dashboard navigation',
   });
-  fireEvent.click(within(nav).getByRole('button', { name: /medical records/i }));
+  fireEvent.click(within(nav).getByRole('link', { name: /medical records/i }));
 }
 
 async function openProfileSection() {
   const nav = await screen.findByRole('navigation', {
     name: 'Dashboard navigation',
   });
-  fireEvent.click(within(nav).getByRole('button', { name: /my profile/i }));
+  fireEvent.click(within(nav).getByRole('link', { name: /my profile/i }));
 }
 
 function fillNewRecordForm(title, visitDate) {
@@ -154,6 +171,7 @@ describe('App patient account-switch record isolation', () => {
   let consoleErrorSpy;
 
   beforeEach(() => {
+    window.history.pushState({}, '', '/');
     mocks.auth.currentUser = null;
     mocks.authListeners.clear();
     consoleErrorSpy = null;
@@ -575,7 +593,7 @@ describe('App patient account-switch record isolation', () => {
       emitAuthState(staleUser);
     });
 
-    expect(await screen.findByText('Create Your Account')).toBeInTheDocument();
+    expect(await screen.findByText('Welcome Back')).toBeInTheDocument();
     expect(mocks.signOut).toHaveBeenCalledTimes(1);
     expect(mocks.runTransaction).not.toHaveBeenCalled();
     expect(mocks.getMedicalRecords).not.toHaveBeenCalled();
@@ -1018,6 +1036,7 @@ describe('AuthContext lifecycle and session isolation', () => {
   let consoleErrorSpy;
 
   beforeEach(() => {
+    window.history.pushState({}, '', '/');
     mocks.auth.currentUser = null;
     mocks.authListeners.clear();
     consoleErrorSpy = null;
@@ -1108,12 +1127,11 @@ describe('AuthContext lifecycle and session isolation', () => {
       return { user: patientA };
     });
 
-    renderApp();
+    renderApp('/login');
     await act(async () => {
       emitAuthState(null);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
     expect(screen.getByText('Welcome Back')).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('Email Address'), {
@@ -1167,7 +1185,7 @@ describe('AuthContext lifecycle and session isolation', () => {
       }),
     );
 
-    renderApp();
+    renderApp('/register');
     await act(async () => {
       emitAuthState(null);
     });
@@ -1204,7 +1222,9 @@ describe('AuthContext lifecycle and session isolation', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /log out/i }));
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Create an account' }));
+    fireEvent.click(
+      await screen.findByRole('link', { name: 'Create an account' }),
+    );
 
     const newUser2 = {
       uid: 'uid-new-2',
@@ -1275,7 +1295,7 @@ describe('AuthContext lifecycle and session isolation', () => {
       }),
     );
 
-    renderApp();
+    renderApp('/register');
     await act(async () => {
       emitAuthState(null);
     });
@@ -1563,6 +1583,7 @@ describe('AuthContext Codex review regression fixes', () => {
   let consoleErrorSpy;
 
   beforeEach(() => {
+    window.history.pushState({}, '', '/');
     mocks.auth.currentUser = null;
     mocks.authListeners.clear();
     consoleErrorSpy = null;
@@ -1892,7 +1913,7 @@ describe('AuthContext Codex review regression fixes', () => {
       }),
     );
 
-    renderApp();
+    renderApp('/register');
     await act(async () => {
       emitAuthState(null);
     });
@@ -1961,7 +1982,7 @@ describe('AuthContext Codex review regression fixes', () => {
       }),
     );
 
-    renderApp();
+    renderApp('/register');
     await act(async () => {
       emitAuthState(null);
     });
@@ -2004,7 +2025,9 @@ describe('AuthContext Codex review regression fixes', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /log out/i }));
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Create an account' }));
+    fireEvent.click(
+      await screen.findByRole('link', { name: 'Create an account' }),
+    );
 
     const userDelayedAuth = {
       uid: 'uid-reg-delayed',
@@ -2077,7 +2100,7 @@ describe('AuthContext Codex review regression fixes', () => {
       }),
     );
 
-    renderApp();
+    renderApp('/register');
     await act(async () => {
       emitAuthState(null);
     });
@@ -2108,5 +2131,398 @@ describe('AuthContext Codex review regression fixes', () => {
       { patientId: 'LC-uid-reg-fallback', fullName: 'Fallback Patient' },
       { merge: true },
     );
+  });
+});
+
+describe('Phase 2 React Router navigation and route guards', () => {
+  beforeEach(() => {
+    window.history.pushState({}, '', '/');
+    mocks.auth.currentUser = null;
+    mocks.authListeners.clear();
+
+    mocks.onAuthStateChanged.mockImplementation((_auth, callback) => {
+      mocks.authListeners.add(callback);
+      return () => {
+        mocks.authListeners.delete(callback);
+      };
+    });
+
+    mocks.doc.mockImplementation((_db, collectionName, id) => ({
+      collectionName,
+      id,
+    }));
+
+    mocks.runTransaction.mockImplementation(async (_db, updateFn) =>
+      updateFn({
+        get: async (ref) => ({
+          data: () => ({
+            patientId: `LC-${ref.id}`,
+            fullName: ref.id === patientA.uid ? 'Patient A' : 'Patient B',
+            phoneNumber: ref.id === patientA.uid ? '555-0100' : '555-0200',
+          }),
+        }),
+        set: vi.fn(),
+      }),
+    );
+
+    mocks.updateDoc.mockResolvedValue(undefined);
+    mocks.signInWithEmailAndPassword.mockReset();
+    mocks.createUserWithEmailAndPassword.mockReset();
+    mocks.updateProfile.mockReset();
+    mocks.signOut.mockReset();
+    mocks.signOut.mockImplementation(async () => {
+      emitAuthState(null);
+    });
+    mocks.getMedicalRecords.mockReset();
+    mocks.getMedicalRecords.mockResolvedValue([]);
+    mocks.addMedicalRecord.mockReset();
+    mocks.addMedicalRecord.mockResolvedValue({ id: 'new-rec' });
+  });
+
+  afterEach(() => {
+    mocks.auth.currentUser = null;
+    mocks.authListeners.clear();
+  });
+
+  it('redirects unauthenticated root / and protected routes to /login and restores intended destination after login', async () => {
+    mocks.getMedicalRecords.mockResolvedValue([recordA]);
+    mocks.signInWithEmailAndPassword.mockImplementationOnce(async () => {
+      emitAuthState(patientA);
+      return { user: patientA };
+    });
+
+    const { router } = renderMemoryApp(['/dashboard/medical-records']);
+    await act(async () => {
+      emitAuthState(null);
+    });
+
+    expect(await screen.findByText('Welcome Back')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/login');
+    expect(screen.queryByText('Your Medical History')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'patient.a@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Log In' }));
+
+    expect(await screen.findByText('Patient A Blood Test')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/dashboard/medical-records');
+  });
+
+  it('shows auth loading screen without flashing protected content before auth resolves', async () => {
+    renderMemoryApp(['/dashboard/medical-records']);
+
+    expect(
+      screen.getByText('Loading your LifeCare account...'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Your Medical History')).not.toBeInTheDocument();
+    expect(screen.queryByText('Welcome Back')).not.toBeInTheDocument();
+
+    await act(async () => {
+      emitAuthState(null);
+    });
+
+    expect(await screen.findByText('Welcome Back')).toBeInTheDocument();
+  });
+
+  it('redirects authenticated users away from /login, /register, and / to /dashboard without loops', async () => {
+    const loginView = renderMemoryApp(['/login']);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('Hello, Patient A')).toBeInTheDocument();
+    expect(loginView.router.state.location.pathname).toBe('/dashboard');
+    loginView.unmount();
+
+    const registerView = renderMemoryApp(['/register']);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('Hello, Patient A')).toBeInTheDocument();
+    expect(registerView.router.state.location.pathname).toBe('/dashboard');
+    registerView.unmount();
+
+    const rootView = renderMemoryApp(['/']);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('Hello, Patient A')).toBeInTheDocument();
+    expect(rootView.router.state.location.pathname).toBe('/dashboard');
+  });
+
+  it('renders all nested dashboard routes, preserves active nav links, and supports back/forward navigation', async () => {
+    const { router } = renderMemoryApp(['/dashboard']);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+
+    expect(await screen.findByText('Hello, Patient A')).toBeInTheDocument();
+    const nav = screen.getByRole('navigation', {
+      name: 'Dashboard navigation',
+    });
+    expect(within(nav).getByRole('link', { name: /overview/i })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+
+    fireEvent.click(within(nav).getByRole('link', { name: /my profile/i }));
+    expect(await screen.findByText('LC-uid-a')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/dashboard/profile');
+    expect(
+      within(nav).getByRole('link', { name: /my profile/i }),
+    ).toHaveAttribute('aria-current', 'page');
+
+    fireEvent.click(within(nav).getByRole('link', { name: /upload reports/i }));
+    expect(
+      await screen.findByText('Report uploads are not set up yet'),
+    ).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/dashboard/upload-reports');
+
+    fireEvent.click(
+      within(nav).getByRole('link', { name: /doctor information/i }),
+    );
+    expect(
+      await screen.findByText('No doctor information has been added'),
+    ).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/dashboard/doctor-information');
+
+    fireEvent.click(within(nav).getByRole('link', { name: /medical records/i }));
+    expect(await screen.findByText('Your Medical History')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/dashboard/medical-records');
+
+    // Back and forward history traversal inside the SPA router.
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(
+      await screen.findByText('No doctor information has been added'),
+    ).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/dashboard/doctor-information');
+
+    await act(async () => {
+      await router.navigate(1);
+    });
+    expect(await screen.findByText('Your Medical History')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/dashboard/medical-records');
+  });
+
+  it('supports direct navigation/refresh on nested protected routes and public /register route', async () => {
+    const publicReg = renderMemoryApp(['/register']);
+    await act(async () => {
+      emitAuthState(null);
+    });
+    expect(await screen.findByText('Create Your Account')).toBeInTheDocument();
+    publicReg.unmount();
+
+    const directUploads = renderMemoryApp(['/dashboard/upload-reports']);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(
+      await screen.findByText('Report uploads are not set up yet'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { level: 1, name: 'Upload Reports' }),
+    ).toBeInTheDocument();
+    directUploads.unmount();
+
+    renderMemoryApp(['/dashboard/doctor-information']);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(
+      await screen.findByText('No doctor information has been added'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { level: 1, name: 'Doctor Information' }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders NotFoundPage for unknown routes for both unauthenticated and authenticated users', async () => {
+    const signedOut = renderMemoryApp(['/does-not-exist']);
+    await act(async () => {
+      emitAuthState(null);
+    });
+    expect(await screen.findByText('Page Not Found')).toBeInTheDocument();
+    expect(
+      screen.getByRole('link', { name: 'Go to Log In' }),
+    ).toHaveAttribute('href', '/login');
+    signedOut.unmount();
+
+    renderMemoryApp(['/dashboard/unknown-section']);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('Page Not Found')).toBeInTheDocument();
+    expect(
+      screen.getByRole('link', { name: 'Back to Dashboard' }),
+    ).toHaveAttribute('href', '/dashboard');
+  });
+
+  it('ignores unsafe external redirect targets and clears destination state on logout', async () => {
+    const externalRedirect = renderMemoryApp([
+      { pathname: '/login', state: { from: '//evil.example/phish' } },
+    ]);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('Hello, Patient A')).toBeInTheDocument();
+    expect(externalRedirect.router.state.location.pathname).toBe('/dashboard');
+    externalRedirect.unmount();
+
+    const logoutTest = renderMemoryApp(['/dashboard/medical-records']);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('Your Medical History')).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /log out/i }));
+    });
+    expect(await screen.findByText('Welcome Back')).toBeInTheDocument();
+    expect(logoutTest.router.state.location.pathname).toBe('/login');
+    expect(logoutTest.router.state.location.state).toBeNull();
+
+    await act(async () => {
+      emitAuthState(patientB);
+    });
+    expect(await screen.findByText('Hello, Patient B')).toBeInTheDocument();
+    expect(logoutTest.router.state.location.pathname).toBe('/dashboard');
+  });
+
+  it('FIX 1: creates one browser router and does not leave duplicate popstate listeners under StrictMode', async () => {
+    const activePopstateListeners = new Set();
+    const realAddEventListener = window.addEventListener.bind(window);
+    const realRemoveEventListener = window.removeEventListener.bind(window);
+
+    const addSpy = vi
+      .spyOn(window, 'addEventListener')
+      .mockImplementation((type, listener, options) => {
+        if (type === 'popstate') {
+          activePopstateListeners.add(listener);
+        }
+        return realAddEventListener(type, listener, options);
+      });
+    const removeSpy = vi
+      .spyOn(window, 'removeEventListener')
+      .mockImplementation((type, listener, options) => {
+        if (type === 'popstate') {
+          activePopstateListeners.delete(listener);
+        }
+        return realRemoveEventListener(type, listener, options);
+      });
+
+    window.history.pushState({}, '', '/dashboard');
+    let browserRouter;
+    let unmount;
+
+    try {
+      browserRouter = createBrowserRouter(appRoutes);
+      const rendered = render(
+        <StrictMode>
+          <AuthProvider>
+            <App router={browserRouter} />
+          </AuthProvider>
+        </StrictMode>,
+      );
+      unmount = rendered.unmount;
+
+      await act(async () => {
+        emitAuthState(patientA);
+      });
+      expect(await screen.findByText('Hello, Patient A')).toBeInTheDocument();
+      // Only one popstate listener may be registered/active under StrictMode.
+      expect(activePopstateListeners.size).toBe(1);
+
+      const nav = screen.getByRole('navigation', {
+        name: 'Dashboard navigation',
+      });
+      fireEvent.click(within(nav).getByRole('link', { name: /my profile/i }));
+      expect(await screen.findByText('LC-uid-a')).toBeInTheDocument();
+      expect(activePopstateListeners.size).toBe(1);
+
+      unmount();
+      unmount = null;
+      // The singleton browser router owns the listener until dispose() is called.
+      expect(activePopstateListeners.size).toBe(1);
+
+      browserRouter.dispose();
+      browserRouter = null;
+      expect(activePopstateListeners.size).toBe(0);
+    } finally {
+      if (unmount) {
+        unmount();
+      }
+      if (browserRouter) {
+        browserRouter.dispose();
+      }
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
+  });
+
+  it('FIX 2: validates redirect destinations strictly using same-origin URL resolution', async () => {
+    const rejectedDestinations = [
+      '//evil.example/phish',
+      '/\\evil.example',
+      '/\\\\evil.example',
+      'https://evil.example/phish',
+      { pathname: 'http://[invalid' },
+      '/login?redirect=1',
+      '/register/',
+      '/\t/evil.example',
+    ];
+
+    for (const from of rejectedDestinations) {
+      const view = renderMemoryApp([{ pathname: '/login', state: { from } }]);
+      await act(async () => {
+        emitAuthState(patientA);
+      });
+      expect(await screen.findByText('Hello, Patient A')).toBeInTheDocument();
+      expect(view.router.state.location.pathname).toBe('/dashboard');
+      expect(view.router.state.location.search).toBe('');
+      view.unmount();
+    }
+
+    // Valid internal dashboard destination without query string.
+    const validPath = renderMemoryApp([
+      {
+        pathname: '/login',
+        state: { from: '/dashboard/profile' },
+      },
+    ]);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('LC-uid-a')).toBeInTheDocument();
+    expect(validPath.router.state.location.pathname).toBe('/dashboard/profile');
+    validPath.unmount();
+
+    // Valid internal destination with query string (object form matching ProtectedRoute).
+    const validQuery = renderMemoryApp([
+      {
+        pathname: '/login',
+        state: {
+          from: {
+            pathname: '/dashboard/medical-records',
+            search: '?tab=recent&page=2',
+            hash: '#history',
+          },
+        },
+      },
+    ]);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('Your Medical History')).toBeInTheDocument();
+    expect(validQuery.router.state.location.pathname).toBe(
+      '/dashboard/medical-records',
+    );
+    expect(validQuery.router.state.location.search).toBe('?tab=recent&page=2');
+    expect(validQuery.router.state.location.hash).toBe('#history');
+    validQuery.unmount();
   });
 });

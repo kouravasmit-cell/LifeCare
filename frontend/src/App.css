@@ -128,7 +128,28 @@ body {
   color: #176b87;
   font: inherit;
   font-weight: 700;
+  text-decoration: none;
   cursor: pointer;
+}
+
+.not-found-card {
+  text-align: center;
+}
+
+.not-found-link {
+  display: inline-block;
+  padding: 14px 24px;
+  border-radius: 7px;
+  background: #176b87;
+  color: white;
+  font-size: 16px;
+  font-weight: bold;
+  text-decoration: none;
+}
+
+.not-found-link:hover,
+.not-found-link:focus-visible {
+  background: #125a72;
 }
 
 .register-card .mode-switch:hover,
@@ -240,6 +261,7 @@ body {
   color: #526676;
   font-size: 14px;
   font-weight: 600;
+  text-decoration: none;
   text-align: left;
   cursor: pointer;
 }
@@ -455,6 +477,7 @@ body {
   border-radius: 12px;
   background: #fff;
   color: inherit;
+  text-decoration: none;
   text-align: left;
   cursor: pointer;
   transition: border-color 150ms ease, transform 150ms ease, box-shadow 150ms ease;
