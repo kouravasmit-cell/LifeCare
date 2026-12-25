@@ -1,32 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  createUserWithEmailAndPassword,
-  onAuthStateChanged,
-  signInWithEmailAndPassword,
-  signOut,
-  updateProfile,
-} from 'firebase/auth';
-import {
-  doc,
-  runTransaction,
-  updateDoc,
-} from 'firebase/firestore';
 
 import MedicalRecords from './components/MedicalRecords';
-
+import { useAuth } from './hooks/useAuth';
 import {
   addMedicalRecord,
   getMedicalRecords,
 } from './services/medicalRecordsService';
-import { auth, db } from './firebase/firebase';
 import './App.css';
-
-const INVALID_SESSION_AUTH_CODES = new Set([
-  'auth/invalid-refresh-token',
-  'auth/user-token-expired',
-  'auth/user-not-found',
-  'auth/user-disabled',
-]);
 
 const dashboardSections = [
   { id: 'overview', label: 'Overview', icon: '⌂' },
@@ -36,88 +16,209 @@ const dashboardSections = [
   { id: 'doctors', label: 'Doctor Information', icon: '+' },
 ];
 
-async function ensurePatientProfile(user, registrationName = '') {
-  const profileRef = doc(db, 'users', user.uid);
-
-  return runTransaction(db, async (transaction) => {
-    const profileSnapshot = await transaction.get(profileRef);
-    const profileData = profileSnapshot.data() || {};
-    const updates = {};
-    let patientId = profileData.patientId;
-
-    if (Object.prototype.hasOwnProperty.call(profileData, 'patientId')) {
-      if (typeof patientId !== 'string' || patientId.trim().length === 0) {
-        throw new Error('An existing Patient ID field is invalid and was not changed.');
-      }
-    } else {
-      patientId = `LC-${user.uid}`;
-      updates.patientId = patientId;
-    }
-
-    if (
-      registrationName &&
-      !Object.prototype.hasOwnProperty.call(profileData, 'fullName')
-    ) {
-      updates.fullName = registrationName;
-    }
-
-    if (Object.keys(updates).length > 0) {
-      transaction.set(profileRef, updates, { merge: true });
-    }
-
-    return { ...profileData, ...updates, patientId };
+function ProfilePanel({
+  currentUser,
+  userName,
+  patientId,
+  patientProfileError,
+  profileDetails,
+  profileSaving,
+  profileMessage,
+  profileMessageType,
+  onSaveProfile,
+  onClearProfileMessage,
+}) {
+  const [profileDraft, setProfileDraft] = useState({
+    fullName: '',
+    phoneNumber: '',
   });
-}
+  const [isEditingProfile, setIsEditingProfile] = useState(false);
 
-function getProfileErrorMessage(error) {
-  if (error.code === 'permission-denied') {
-    return 'You do not have permission to update this profile.';
-  }
+  const startProfileEdit = () => {
+    setProfileDraft({ ...profileDetails });
+    onClearProfileMessage();
+    setIsEditingProfile(true);
+  };
 
-  if (error.code === 'unavailable' || error.code === 'network-request-failed') {
-    return 'Unable to connect. Check your internet connection and try again.';
-  }
+  const cancelProfileEdit = () => {
+    setProfileDraft({ ...profileDetails });
+    onClearProfileMessage();
+    setIsEditingProfile(false);
+  };
 
-  return 'We could not save your profile. Please try again.';
-}
+  const handleProfileSave = async (event) => {
+    event.preventDefault();
+    const result = await onSaveProfile(profileDraft);
+    if (result?.success) {
+      setIsEditingProfile(false);
+    }
+  };
 
-function getAuthErrorMessage(error) {
-  switch (error.code) {
-    case 'auth/email-already-in-use':
-      return 'An account with this email already exists. Try logging in instead.';
-    case 'auth/invalid-email':
-      return 'Please enter a valid email address.';
-    case 'auth/invalid-credential':
-    case 'auth/user-not-found':
-    case 'auth/wrong-password':
-      return 'The email or password is incorrect. Please try again.';
-    case 'auth/weak-password':
-      return 'Choose a stronger password with at least 8 characters.';
-    case 'auth/too-many-requests':
-      return 'Too many attempts. Please wait a little and try again.';
-    case 'auth/network-request-failed':
-      return 'Unable to connect. Check your internet connection and try again.';
-    case 'auth/user-disabled':
-      return 'This account is disabled. Please contact support.';
-    default:
-      return 'We could not complete your request. Please try again.';
-  }
+  return (
+    <section className="content-panel profile-panel">
+      <div className="profile-heading">
+        <span className="profile-avatar" aria-hidden="true">
+          {userName.charAt(0).toUpperCase()}
+        </span>
+        <div>
+          <p className="section-kicker">YOUR ACCOUNT</p>
+          <h2>{userName}</h2>
+          <p className="panel-intro">
+            Update your contact details for your account.
+          </p>
+        </div>
+      </div>
+      {isEditingProfile ? (
+        <form
+          className="profile-edit-form is-editing"
+          onSubmit={handleProfileSave}
+        >
+          <div className="profile-details">
+            <div className="detail-row">
+              <label htmlFor="profile-full-name">Full Name</label>
+              <input
+                id="profile-full-name"
+                className="profile-edit-input"
+                type="text"
+                value={profileDraft.fullName}
+                onChange={(event) =>
+                  setProfileDraft((draft) => ({
+                    ...draft,
+                    fullName: event.target.value,
+                  }))
+                }
+                maxLength={100}
+                required
+              />
+            </div>
+            <div className="detail-row">
+              <span>Email Address</span>
+              <strong>{currentUser.email || 'No email available'}</strong>
+            </div>
+            <div className="detail-row">
+              <label htmlFor="profile-phone-number">Phone Number</label>
+              <input
+                id="profile-phone-number"
+                className="profile-edit-input"
+                type="tel"
+                value={profileDraft.phoneNumber}
+                onChange={(event) =>
+                  setProfileDraft((draft) => ({
+                    ...draft,
+                    phoneNumber: event.target.value,
+                  }))
+                }
+                maxLength={20}
+                placeholder="Optional"
+                autoComplete="tel"
+              />
+            </div>
+            <div className="detail-row">
+              <span>Patient ID</span>
+              <strong className={patientId ? 'patient-id-value' : undefined}>
+                {patientId || patientProfileError || 'Patient ID is loading...'}
+              </strong>
+            </div>
+          </div>
+
+          {profileMessage && (
+            <p
+              className={`profile-message ${profileMessageType}`}
+              role={profileMessageType === 'error' ? 'alert' : 'status'}
+            >
+              {profileMessage}
+            </p>
+          )}
+
+          <div className="profile-actions">
+            <button
+              key="save-profile"
+              className="profile-save-button"
+              type="submit"
+              disabled={profileSaving}
+            >
+              {profileSaving ? 'Saving...' : 'Save Changes'}
+            </button>
+            <button
+              key="cancel-profile"
+              className="profile-cancel-button"
+              type="button"
+              onClick={cancelProfileEdit}
+              disabled={profileSaving}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <div className="profile-details">
+            <div className="detail-row">
+              <span>Full Name</span>
+              <strong>
+                {profileDetails.fullName || 'No name added to your account'}
+              </strong>
+            </div>
+            <div className="detail-row">
+              <span>Email Address</span>
+              <strong>{currentUser.email || 'No email available'}</strong>
+            </div>
+            <div className="detail-row">
+              <span>Phone Number</span>
+              <strong>{profileDetails.phoneNumber || 'Not provided'}</strong>
+            </div>
+            <div className="detail-row">
+              <span>Patient ID</span>
+              <strong className={patientId ? 'patient-id-value' : undefined}>
+                {patientId || patientProfileError || 'Patient ID is loading...'}
+              </strong>
+            </div>
+          </div>
+
+          {profileMessage && (
+            <p
+              className={`profile-message ${profileMessageType}`}
+              role={profileMessageType === 'error' ? 'alert' : 'status'}
+            >
+              {profileMessage}
+            </p>
+          )}
+
+          <div className="profile-actions">
+            <button
+              key="edit-profile"
+              className="profile-save-button"
+              type="button"
+              onClick={startProfileEdit}
+            >
+              Edit Details
+            </button>
+          </div>
+        </>
+      )}
+    </section>
+  );
 }
 
 function App() {
-  const [currentUser, setCurrentUser] = useState(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [patientId, setPatientId] = useState('');
-  const [patientProfileError, setPatientProfileError] = useState('');
-  const [profileDetails, setProfileDetails] = useState({ fullName: '', phoneNumber: '' });
-  const [profileDraft, setProfileDraft] = useState({ fullName: '', phoneNumber: '' });
-  const [isEditingProfile, setIsEditingProfile] = useState(false);
-  const [profileSaving, setProfileSaving] = useState(false);
-  const [profileMessage, setProfileMessage] = useState('');
-  const [profileMessageType, setProfileMessageType] = useState('error');
-  const profileLoadVersion = useRef(0);
-  const activeProfileUidRef = useRef(null);
-  const profileSaveVersionRef = useRef(0);
+  const {
+    currentUser,
+    authLoading,
+    authSessionVersion,
+    patientId,
+    patientProfileError,
+    profileDetails,
+    profileSaving,
+    profileMessage,
+    profileMessageType,
+    subscribeToAuthSessionChange,
+    login,
+    register,
+    logout,
+    updateProfileDetails,
+    clearProfileMessage,
+  } = useAuth();
+
   const [isRegistering, setIsRegistering] = useState(true);
   const [activeSection, setActiveSection] = useState('overview');
   const [name, setName] = useState('');
@@ -130,68 +231,106 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [medicalRecordsState, setMedicalRecordsState] = useState({
     ownerUid: null,
+    sessionVersion: null,
     records: [],
   });
   const [recordsLoading, setRecordsLoading] = useState(false);
   const [recordSaving, setRecordSaving] = useState(false);
   const [recordsError, setRecordsError] = useState('');
   const activeRecordsUidRef = useRef(null);
+  const activeRecordsSessionVersionRef = useRef(0);
   const recordsRequestVersionRef = useRef(0);
   const recordsAddVersionRef = useRef(0);
 
   const currentUserUid = currentUser?.uid || null;
   const visibleMedicalRecords =
-    currentUserUid && medicalRecordsState.ownerUid === currentUserUid
+    currentUserUid &&
+    medicalRecordsState.ownerUid === currentUserUid &&
+    medicalRecordsState.sessionVersion === authSessionVersion
       ? medicalRecordsState.records.filter(
           (record) => record?.patientUid === currentUserUid,
         )
       : [];
 
-  const resetRecordsForUid = useCallback((nextUid, nextLoading) => {
-    activeRecordsUidRef.current = nextUid;
-    recordsRequestVersionRef.current += 1;
-    recordsAddVersionRef.current += 1;
-    setMedicalRecordsState({ ownerUid: null, records: [] });
-    setRecordsError('');
-    setRecordSaving(false);
-    setRecordsLoading(nextLoading);
-  }, []);
+  const resetRecordsForSession = useCallback(
+    (nextUid, nextSessionVersion, nextLoading) => {
+      activeRecordsUidRef.current = nextUid;
+      activeRecordsSessionVersionRef.current = nextSessionVersion;
+      recordsRequestVersionRef.current += 1;
+      recordsAddVersionRef.current += 1;
+      setMedicalRecordsState({
+        ownerUid: null,
+        sessionVersion: null,
+        records: [],
+      });
+      setRecordsError('');
+      setRecordSaving(false);
+      setRecordsLoading(nextLoading);
+    },
+    [],
+  );
 
-  const resetProfileForUid = useCallback((nextUid) => {
-    activeProfileUidRef.current = nextUid;
-    profileLoadVersion.current += 1;
-    profileSaveVersionRef.current += 1;
-    setPatientId('');
-    setPatientProfileError('');
-    setProfileDetails({ fullName: '', phoneNumber: '' });
-    setProfileDraft({ fullName: '', phoneNumber: '' });
-    setIsEditingProfile(false);
-    setProfileSaving(false);
-    setProfileMessage('');
-    setProfileMessageType('error');
-    return profileLoadVersion.current;
-  }, []);
+  useEffect(() => {
+    return subscribeToAuthSessionChange(
+      ({ uid, sessionVersion, isAuthenticated }) => {
+        resetRecordsForSession(uid, sessionVersion, isAuthenticated);
+        setDashboardNotice('');
+      },
+    );
+  }, [subscribeToAuthSessionChange, resetRecordsForSession]);
 
   useEffect(() => {
     let isActive = true;
     const targetUid = currentUser?.uid || null;
-    activeRecordsUidRef.current = targetUid;
+    const targetSessionVersion = authSessionVersion;
+
+    if (targetSessionVersion < activeRecordsSessionVersionRef.current) {
+      return () => {
+        isActive = false;
+      };
+    }
+
+    if (targetSessionVersion > activeRecordsSessionVersionRef.current) {
+      activeRecordsUidRef.current = targetUid;
+      activeRecordsSessionVersionRef.current = targetSessionVersion;
+    }
+
+    if (!currentUser || !targetUid) {
+      if (
+        isActive &&
+        activeRecordsUidRef.current === null &&
+        activeRecordsSessionVersionRef.current === targetSessionVersion
+      ) {
+        setMedicalRecordsState({
+          ownerUid: null,
+          sessionVersion: null,
+          records: [],
+        });
+        setRecordsError('');
+        setRecordsLoading(false);
+      }
+      return () => {
+        isActive = false;
+      };
+    }
+
+    if (
+      activeRecordsUidRef.current !== targetUid ||
+      activeRecordsSessionVersionRef.current !== targetSessionVersion
+    ) {
+      return () => {
+        isActive = false;
+      };
+    }
+
     const requestVersion = ++recordsRequestVersionRef.current;
 
     async function syncRecords() {
-      if (!currentUser || !targetUid) {
-        if (isActive) {
-          setMedicalRecordsState({ ownerUid: null, records: [] });
-          setRecordsError('');
-          setRecordsLoading(false);
-        }
-        return;
-      }
-
       setMedicalRecordsState((current) =>
-        current.ownerUid === targetUid
+        current.ownerUid === targetUid &&
+        current.sessionVersion === targetSessionVersion
           ? current
-          : { ownerUid: null, records: [] },
+          : { ownerUid: null, sessionVersion: null, records: [] },
       );
       setRecordsLoading(true);
       setRecordsError('');
@@ -202,10 +341,12 @@ function App() {
         if (
           isActive &&
           activeRecordsUidRef.current === targetUid &&
+          activeRecordsSessionVersionRef.current === targetSessionVersion &&
           recordsRequestVersionRef.current === requestVersion
         ) {
           setMedicalRecordsState({
             ownerUid: targetUid,
+            sessionVersion: targetSessionVersion,
             records,
           });
         }
@@ -215,13 +356,22 @@ function App() {
         if (
           isActive &&
           activeRecordsUidRef.current === targetUid &&
+          activeRecordsSessionVersionRef.current === targetSessionVersion &&
           recordsRequestVersionRef.current === requestVersion
         ) {
-          setMedicalRecordsState({ ownerUid: null, records: [] });
+          setMedicalRecordsState({
+            ownerUid: null,
+            sessionVersion: null,
+            records: [],
+          });
           setRecordsError('Unable to load medical records. Please try again.');
         }
       } finally {
-        if (isActive && activeRecordsUidRef.current === targetUid) {
+        if (
+          isActive &&
+          activeRecordsUidRef.current === targetUid &&
+          activeRecordsSessionVersionRef.current === targetSessionVersion
+        ) {
           setRecordsLoading(false);
         }
       }
@@ -232,212 +382,13 @@ function App() {
     return () => {
       isActive = false;
     };
-  }, [currentUser]);
-  useEffect(() => {
-    let isActive = true;
-    let authEvent = 0;
-    let hasReceivedAuthState = false;
-    let lastUserUid = null;
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      const nextUserUid = user?.uid || null;
-      if (hasReceivedAuthState && nextUserUid === lastUserUid) {
-        return;
-      }
-
-      hasReceivedAuthState = true;
-      lastUserUid = nextUserUid;
-      const currentEvent = ++authEvent;
-      resetRecordsForUid(nextUserUid, Boolean(user));
-      const currentProfileEvent = resetProfileForUid(nextUserUid);
-
-      if (!user) {
-        setCurrentUser(null);
-        setAuthLoading(false);
-        return;
-      }
-
-      setAuthLoading(true);
-      if (typeof user.getIdToken === 'function') {
-        try {
-          await user.getIdToken();
-        } catch (error) {
-          if (
-            !isActive ||
-            currentEvent !== authEvent ||
-            currentProfileEvent !== profileLoadVersion.current
-          ) {
-            return;
-          }
-
-          if (INVALID_SESSION_AUTH_CODES.has(error?.code)) {
-            resetRecordsForUid(null, false);
-            resetProfileForUid(null);
-            setCurrentUser(null);
-            setAuthLoading(false);
-            try {
-              await signOut(auth);
-            } catch {
-              // Keep the UI signed out even if clearing the stale session fails.
-            }
-            return;
-          }
-        }
-
-        if (
-          !isActive ||
-          currentEvent !== authEvent ||
-          currentProfileEvent !== profileLoadVersion.current
-        ) {
-          return;
-        }
-      }
-
-      setCurrentUser(user);
-      try {
-        const profile = await ensurePatientProfile(user);
-        if (
-          isActive &&
-          currentEvent === authEvent &&
-          currentProfileEvent === profileLoadVersion.current &&
-          activeProfileUidRef.current === nextUserUid
-        ) {
-          setPatientId(profile.patientId);
-          setProfileDetails({
-            fullName:
-              typeof profile.fullName === 'string' &&
-              profile.fullName.trim().length > 0
-                ? profile.fullName
-                : user.displayName || '',
-            phoneNumber:
-              typeof profile.phoneNumber === 'string' ? profile.phoneNumber : '',
-          });
-        }
-      } catch {
-        if (
-          isActive &&
-          currentEvent === authEvent &&
-          currentProfileEvent === profileLoadVersion.current &&
-          activeProfileUidRef.current === nextUserUid
-        ) {
-          setPatientProfileError(
-            'We could not load your Patient ID. Check your connection or contact support.',
-          );
-        }
-      } finally {
-        if (
-          isActive &&
-          currentEvent === authEvent &&
-          currentProfileEvent === profileLoadVersion.current &&
-          activeProfileUidRef.current === nextUserUid
-        ) {
-          setAuthLoading(false);
-        }
-      }
-    });
-
-    return () => {
-      isActive = false;
-      unsubscribe();
-    };
-  }, [resetRecordsForUid, resetProfileForUid]);
+  }, [currentUser, authSessionVersion]);
 
   const switchMode = () => {
     setIsRegistering((currentMode) => !currentMode);
     setMessage('');
     setPassword('');
     setConfirmPassword('');
-  };
-
-  const startProfileEdit = () => {
-    setProfileDraft({ ...profileDetails });
-    setProfileMessage('');
-    setProfileMessageType('error');
-    setIsEditingProfile(true);
-  };
-
-  const cancelProfileEdit = () => {
-    setProfileDraft({ ...profileDetails });
-    setProfileMessage('');
-    setProfileMessageType('error');
-    setIsEditingProfile(false);
-  };
-
-  const handleProfileSave = async (event) => {
-    event.preventDefault();
-    setProfileMessage('');
-    setProfileMessageType('error');
-
-    const fullName = profileDraft.fullName.trim();
-    const phoneNumber = profileDraft.phoneNumber.trim();
-
-    if (!fullName) {
-      setProfileMessage('Please enter your full name.');
-      return;
-    }
-
-    if (fullName.length > 100) {
-      setProfileMessage('Your full name must be 100 characters or fewer.');
-      return;
-    }
-
-    if (phoneNumber && !/^\+?[\d\s().-]{7,20}$/.test(phoneNumber)) {
-      setProfileMessage('Enter a valid phone number, or leave the field blank.');
-      return;
-    }
-
-    const updates = {};
-    if (fullName !== profileDetails.fullName) updates.fullName = fullName;
-    if (phoneNumber !== profileDetails.phoneNumber) updates.phoneNumber = phoneNumber;
-
-    if (Object.keys(updates).length === 0) {
-      setProfileMessageType('success');
-      setProfileMessage('There are no changes to save.');
-      setIsEditingProfile(false);
-      return;
-    }
-
-    const targetUser = currentUser;
-    const targetUid = targetUser?.uid || null;
-    if (!targetUser || !targetUid) {
-      setProfileMessageType('error');
-      setProfileMessage('You do not have permission to update this profile.');
-      return;
-    }
-
-    const saveVersion = ++profileSaveVersionRef.current;
-
-    try {
-      setProfileSaving(true);
-      const profileRef = doc(db, 'users', targetUid);
-      await updateDoc(profileRef, updates);
-
-      if (
-        activeProfileUidRef.current !== targetUid ||
-        profileSaveVersionRef.current !== saveVersion
-      ) {
-        return;
-      }
-
-      setProfileDetails((currentDetails) => ({ ...currentDetails, ...updates }));
-      setProfileMessageType('success');
-      setProfileMessage('Your profile has been saved.');
-      setIsEditingProfile(false);
-    } catch (error) {
-      if (
-        activeProfileUidRef.current === targetUid &&
-        profileSaveVersionRef.current === saveVersion
-      ) {
-        setProfileMessageType('error');
-        setProfileMessage(getProfileErrorMessage(error));
-      }
-    } finally {
-      if (
-        activeProfileUidRef.current === targetUid &&
-        profileSaveVersionRef.current === saveVersion
-      ) {
-        setProfileSaving(false);
-      }
-    }
   };
 
   const handleSubmit = async (event) => {
@@ -484,43 +435,25 @@ function App() {
       setLoading(true);
 
       if (isRegistering) {
-        const result = await createUserWithEmailAndPassword(
-          auth,
-          cleanEmail,
-          password,
-        );
-        await updateProfile(result.user, { displayName: cleanName });
-        const profile = await ensurePatientProfile(result.user, cleanName);
-        profileLoadVersion.current += 1;
-        setPatientId(profile.patientId);
-        setProfileDetails({
-          fullName:
-            typeof profile.fullName === 'string' ? profile.fullName : cleanName,
-          phoneNumber:
-            typeof profile.phoneNumber === 'string' ? profile.phoneNumber : '',
-        });
-        setAuthLoading(false);
-        if (activeProfileUidRef.current !== result.user.uid) {
-          activeProfileUidRef.current = result.user.uid;
-          profileSaveVersionRef.current += 1;
-          setProfileSaving(false);
+        const result = await register(cleanName, cleanEmail, password);
+        if (result.success) {
+          setActiveSection('overview');
+          setName('');
+          setEmail('');
+          setPassword('');
+          setConfirmPassword('');
+        } else if (!result.stale) {
+          setMessage(result.message);
         }
-        if (activeRecordsUidRef.current !== result.user.uid) {
-          resetRecordsForUid(result.user.uid, true);
-        }
-        setCurrentUser(result.user);
-        setActiveSection('overview');
-        setName('');
-        setEmail('');
-        setPassword('');
-        setConfirmPassword('');
       } else {
-        await signInWithEmailAndPassword(auth, cleanEmail, password);
-        setActiveSection('overview');
-        setPassword('');
+        const result = await login(cleanEmail, password);
+        if (result.success) {
+          setActiveSection('overview');
+          setPassword('');
+        } else {
+          setMessage(result.message);
+        }
       }
-    } catch (error) {
-      setMessage(getAuthErrorMessage(error));
     } finally {
       setLoading(false);
     }
@@ -529,9 +462,17 @@ function App() {
   const handleAddMedicalRecord = async (formData) => {
     const targetUser = currentUser;
     const targetUid = targetUser?.uid || null;
+    const targetSessionVersion = authSessionVersion;
 
-    if (!targetUser || !targetUid) {
-      setRecordsError('Unable to save medical record. Please try again.');
+    if (
+      !targetUser ||
+      !targetUid ||
+      activeRecordsUidRef.current !== targetUid ||
+      activeRecordsSessionVersionRef.current !== targetSessionVersion
+    ) {
+      if (activeRecordsSessionVersionRef.current === targetSessionVersion) {
+        setRecordsError('Unable to save medical record. Please try again.');
+      }
       return false;
     }
 
@@ -545,6 +486,7 @@ function App() {
 
       if (
         activeRecordsUidRef.current !== targetUid ||
+        activeRecordsSessionVersionRef.current !== targetSessionVersion ||
         recordsRequestVersionRef.current !== requestVersion
       ) {
         return false;
@@ -554,6 +496,7 @@ function App() {
 
       if (
         activeRecordsUidRef.current !== targetUid ||
+        activeRecordsSessionVersionRef.current !== targetSessionVersion ||
         recordsRequestVersionRef.current !== requestVersion
       ) {
         return false;
@@ -561,6 +504,7 @@ function App() {
 
       setMedicalRecordsState({
         ownerUid: targetUid,
+        sessionVersion: targetSessionVersion,
         records: updatedRecords,
       });
       return true;
@@ -569,6 +513,7 @@ function App() {
 
       if (
         activeRecordsUidRef.current === targetUid &&
+        activeRecordsSessionVersionRef.current === targetSessionVersion &&
         recordsRequestVersionRef.current === requestVersion
       ) {
         setRecordsError('Unable to save medical record. Please try again.');
@@ -577,6 +522,7 @@ function App() {
     } finally {
       if (
         activeRecordsUidRef.current === targetUid &&
+        activeRecordsSessionVersionRef.current === targetSessionVersion &&
         recordsAddVersionRef.current === addRequestVersion
       ) {
         setRecordSaving(false);
@@ -585,20 +531,16 @@ function App() {
   };
 
   const handleLogout = async () => {
-    try {
-      await signOut(auth);
-      if (!auth.currentUser) {
-        resetRecordsForUid(null, false);
-        resetProfileForUid(null);
-        setDashboardNotice('');
-        setIsRegistering(false);
-        setActiveSection('overview');
-        setMessage('');
-        setEmail('');
-        setPassword('');
-      }
-    } catch {
-      setDashboardNotice('We could not log you out. Please try again.');
+    const result = await logout();
+    if (result.cleared) {
+      setDashboardNotice('');
+      setIsRegistering(false);
+      setActiveSection('overview');
+      setMessage('');
+      setEmail('');
+      setPassword('');
+    } else if (result.error) {
+      setDashboardNotice(result.error);
     }
   };
 
@@ -723,144 +665,19 @@ function App() {
             )}
 
             {activeSection === 'profile' && (
-              <section className="content-panel profile-panel">
-                <div className="profile-heading">
-                  <span className="profile-avatar" aria-hidden="true">
-                    {userName.charAt(0).toUpperCase()}
-                  </span>
-                  <div>
-                    <p className="section-kicker">YOUR ACCOUNT</p>
-                    <h2>{userName}</h2>
-                    <p className="panel-intro">Update your contact details for your account.</p>
-                  </div>
-                </div>
-                {isEditingProfile ? (
-                  <form
-                    className="profile-edit-form is-editing"
-                    onSubmit={handleProfileSave}
-                  >
-                    <div className="profile-details">
-                      <div className="detail-row">
-                        <label htmlFor="profile-full-name">Full Name</label>
-                        <input
-                          id="profile-full-name"
-                          className="profile-edit-input"
-                          type="text"
-                          value={profileDraft.fullName}
-                          onChange={(event) =>
-                            setProfileDraft((draft) => ({
-                              ...draft,
-                              fullName: event.target.value,
-                            }))
-                          }
-                          maxLength={100}
-                          required
-                        />
-                      </div>
-                      <div className="detail-row">
-                        <span>Email Address</span>
-                        <strong>{currentUser.email || 'No email available'}</strong>
-                      </div>
-                      <div className="detail-row">
-                        <label htmlFor="profile-phone-number">Phone Number</label>
-                        <input
-                          id="profile-phone-number"
-                          className="profile-edit-input"
-                          type="tel"
-                          value={profileDraft.phoneNumber}
-                          onChange={(event) =>
-                            setProfileDraft((draft) => ({
-                              ...draft,
-                              phoneNumber: event.target.value,
-                            }))
-                          }
-                          maxLength={20}
-                          placeholder="Optional"
-                          autoComplete="tel"
-                        />
-                      </div>
-                      <div className="detail-row">
-                        <span>Patient ID</span>
-                        <strong className={patientId ? 'patient-id-value' : undefined}>
-                          {patientId || patientProfileError || 'Patient ID is loading...'}
-                        </strong>
-                      </div>
-                    </div>
-
-                    {profileMessage && (
-                      <p
-                        className={`profile-message ${profileMessageType}`}
-                        role={profileMessageType === 'error' ? 'alert' : 'status'}
-                      >
-                        {profileMessage}
-                      </p>
-                    )}
-
-                    <div className="profile-actions">
-                      <button
-                        key="save-profile"
-                        className="profile-save-button"
-                        type="submit"
-                        disabled={profileSaving}
-                      >
-                        {profileSaving ? 'Saving...' : 'Save Changes'}
-                      </button>
-                      <button
-                        key="cancel-profile"
-                        className="profile-cancel-button"
-                        type="button"
-                        onClick={cancelProfileEdit}
-                        disabled={profileSaving}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </form>
-                ) : (
-                  <>
-                    <div className="profile-details">
-                      <div className="detail-row">
-                        <span>Full Name</span>
-                        <strong>{profileDetails.fullName || 'No name added to your account'}</strong>
-                      </div>
-                      <div className="detail-row">
-                        <span>Email Address</span>
-                        <strong>{currentUser.email || 'No email available'}</strong>
-                      </div>
-                      <div className="detail-row">
-                        <span>Phone Number</span>
-                        <strong>{profileDetails.phoneNumber || 'Not provided'}</strong>
-                      </div>
-                      <div className="detail-row">
-                        <span>Patient ID</span>
-                        <strong className={patientId ? 'patient-id-value' : undefined}>
-                          {patientId || patientProfileError || 'Patient ID is loading...'}
-                        </strong>
-                      </div>
-                    </div>
-
-                    {profileMessage && (
-                      <p
-                        className={`profile-message ${profileMessageType}`}
-                        role={profileMessageType === 'error' ? 'alert' : 'status'}
-                      >
-                        {profileMessage}
-                      </p>
-                    )}
-
-                    <div className="profile-actions">
-                      <button
-                        key="edit-profile"
-                        className="profile-save-button"
-                        type="button"
-                        onClick={startProfileEdit}
-                      >
-                        Edit Details
-                      </button>
-                    </div>
-                  </>
-                )}
-              </section>
+              <ProfilePanel
+                key={`${currentUserUid}:${authSessionVersion}`}
+                currentUser={currentUser}
+                userName={userName}
+                patientId={patientId}
+                patientProfileError={patientProfileError}
+                profileDetails={profileDetails}
+                profileSaving={profileSaving}
+                profileMessage={profileMessage}
+                profileMessageType={profileMessageType}
+                onSaveProfile={updateProfileDetails}
+                onClearProfileMessage={clearProfileMessage}
+              />
             )}
 
             {activeSection === 'records' && (
@@ -871,7 +688,7 @@ function App() {
                   </p>
                 )}
                 <MedicalRecords
-                  key={currentUserUid}
+                  key={`${currentUserUid}:${authSessionVersion}`}
                   records={visibleMedicalRecords}
                   onAddRecord={handleAddMedicalRecord}
                   loading={recordSaving || recordsLoading}

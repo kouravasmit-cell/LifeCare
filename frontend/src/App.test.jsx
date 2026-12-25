@@ -41,6 +41,8 @@ vi.mock('./services/medicalRecordsService', () => ({
   getMedicalRecords: mocks.getMedicalRecords,
 }));
 
+import { AuthProvider } from './context/AuthContext.jsx';
+import { useAuth } from './hooks/useAuth.js';
 import App from './App.jsx';
 
 const patientA = {
@@ -117,7 +119,9 @@ function emitAuthState(user) {
 function renderApp() {
   return render(
     <StrictMode>
-      <App />
+      <AuthProvider>
+        <App />
+      </AuthProvider>
     </StrictMode>,
   );
 }
@@ -1007,5 +1011,1102 @@ describe('App patient account-switch record isolation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Edit Details' }));
     expect(screen.getByLabelText('Full Name')).toHaveValue('Patient A Latest');
     expect(screen.getByLabelText('Phone Number')).toHaveValue('555-0199');
+  });
+});
+
+describe('AuthContext lifecycle and session isolation', () => {
+  let consoleErrorSpy;
+
+  beforeEach(() => {
+    mocks.auth.currentUser = null;
+    mocks.authListeners.clear();
+    consoleErrorSpy = null;
+
+    mocks.onAuthStateChanged.mockImplementation((_auth, callback) => {
+      mocks.authListeners.add(callback);
+      return () => {
+        mocks.authListeners.delete(callback);
+      };
+    });
+
+    mocks.doc.mockImplementation((_db, collectionName, id) => ({
+      collectionName,
+      id,
+    }));
+
+    mocks.runTransaction.mockImplementation(async (_db, updateFn) =>
+      updateFn({
+        get: async (ref) => ({
+          data: () => ({
+            patientId: `LC-${ref.id}`,
+            fullName: ref.id === patientA.uid ? 'Patient A' : 'Patient B',
+            phoneNumber: ref.id === patientA.uid ? '555-0100' : '555-0200',
+          }),
+        }),
+        set: vi.fn(),
+      }),
+    );
+
+    mocks.updateDoc.mockResolvedValue(undefined);
+    mocks.signInWithEmailAndPassword.mockReset();
+    mocks.createUserWithEmailAndPassword.mockReset();
+    mocks.updateProfile.mockReset();
+    mocks.signOut.mockReset();
+    mocks.signOut.mockImplementation(async () => {
+      emitAuthState(null);
+    });
+    mocks.getMedicalRecords.mockReset();
+    mocks.getMedicalRecords.mockResolvedValue([]);
+    mocks.addMedicalRecord.mockReset();
+    mocks.addMedicalRecord.mockResolvedValue({ id: 'new-rec' });
+  });
+
+  afterEach(() => {
+    if (consoleErrorSpy) {
+      consoleErrorSpy.mockRestore();
+      consoleErrorSpy = null;
+    }
+    mocks.auth.currentUser = null;
+    mocks.authListeners.clear();
+  });
+
+  it('cleans up auth listeners properly under StrictMode and leaves none on unmount', async () => {
+    const capturedListeners = [];
+    mocks.onAuthStateChanged.mockImplementation((_auth, callback) => {
+      capturedListeners.push(callback);
+      mocks.authListeners.add(callback);
+      return () => {
+        mocks.authListeners.delete(callback);
+      };
+    });
+
+    const { unmount } = renderApp();
+
+    // StrictMode mounts, cleans up, and remounts the provider effect once.
+    expect(mocks.onAuthStateChanged).toHaveBeenCalledTimes(2);
+    expect(mocks.authListeners.size).toBe(1);
+    expect(mocks.authListeners.has(capturedListeners[0])).toBe(false);
+    expect(mocks.authListeners.has(capturedListeners[1])).toBe(true);
+
+    unmount();
+    expect(mocks.authListeners.size).toBe(0);
+
+    // Calling a previously registered listener after unmount must be ignored.
+    await act(async () => {
+      capturedListeners[1](patientA);
+    });
+    expect(mocks.runTransaction).not.toHaveBeenCalled();
+    expect(mocks.getMedicalRecords).not.toHaveBeenCalled();
+  });
+
+  it('handles login success and error feedback through AuthContext', async () => {
+    mocks.signInWithEmailAndPassword.mockRejectedValueOnce({
+      code: 'auth/wrong-password',
+    });
+    mocks.signInWithEmailAndPassword.mockImplementationOnce(async () => {
+      emitAuthState(patientA);
+      return { user: patientA };
+    });
+
+    renderApp();
+    await act(async () => {
+      emitAuthState(null);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+    expect(screen.getByText('Welcome Back')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: '  patient.a@example.com  ' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'wrongpass' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Log In' }));
+
+    expect(
+      await screen.findByText(
+        'The email or password is incorrect. Please try again.',
+      ),
+    ).toBeInTheDocument();
+    expect(mocks.signInWithEmailAndPassword).toHaveBeenCalledWith(
+      mocks.auth,
+      'patient.a@example.com',
+      'wrongpass',
+    );
+
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'correctpass' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Log In' }));
+
+    expect(await screen.findByText('Hello, Patient A')).toBeInTheDocument();
+    expect(mocks.signInWithEmailAndPassword).toHaveBeenLastCalledWith(
+      mocks.auth,
+      'patient.a@example.com',
+      'correctpass',
+    );
+  });
+
+  it('handles registration through AuthContext with profile initialization and without duplicate session resets', async () => {
+    const newUser = {
+      uid: 'uid-new',
+      email: 'new.patient@example.com',
+      displayName: '',
+    };
+
+    mocks.createUserWithEmailAndPassword.mockImplementationOnce(async () => {
+      mocks.auth.currentUser = newUser;
+      return { user: newUser };
+    });
+    mocks.updateProfile.mockResolvedValueOnce(undefined);
+    mocks.runTransaction.mockImplementationOnce(async (_db, updateFn) =>
+      updateFn({
+        get: async () => ({ data: () => ({}) }),
+        set: vi.fn(),
+      }),
+    );
+
+    renderApp();
+    await act(async () => {
+      emitAuthState(null);
+    });
+
+    fireEvent.change(screen.getByLabelText('Full Name'), {
+      target: { value: 'New Patient' },
+    });
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'new.patient@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.change(screen.getByLabelText('Confirm Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    expect(await screen.findByText('Hello, New Patient')).toBeInTheDocument();
+    expect(mocks.createUserWithEmailAndPassword).toHaveBeenCalledWith(
+      mocks.auth,
+      'new.patient@example.com',
+      'password123',
+    );
+    expect(mocks.updateProfile).toHaveBeenCalledWith(newUser, {
+      displayName: 'New Patient',
+    });
+
+    await openProfileSection();
+    expect(await screen.findByText('LC-uid-new')).toBeInTheDocument();
+    expect(screen.getAllByText('New Patient').length).toBeGreaterThan(0);
+
+    // Also verify registration when onAuthStateChanged fires during creation.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /log out/i }));
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create an account' }));
+
+    const newUser2 = {
+      uid: 'uid-new-2',
+      email: 'second@example.com',
+      displayName: '',
+    };
+    mocks.getMedicalRecords.mockClear();
+    mocks.createUserWithEmailAndPassword.mockImplementationOnce(async () => {
+      emitAuthState(newUser2);
+      return { user: newUser2 };
+    });
+    mocks.updateProfile.mockResolvedValueOnce(undefined);
+    mocks.runTransaction.mockImplementation(async (_db, updateFn) =>
+      updateFn({
+        get: async () => ({
+          data: () => ({ fullName: 'Second Patient' }),
+        }),
+        set: vi.fn(),
+      }),
+    );
+
+    fireEvent.change(screen.getByLabelText('Full Name'), {
+      target: { value: 'Second Patient' },
+    });
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'second@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.change(screen.getByLabelText('Confirm Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    expect(await screen.findByText('Hello, Second Patient')).toBeInTheDocument();
+    expect(mocks.getMedicalRecords).toHaveBeenCalledTimes(1);
+    expect(mocks.getMedicalRecords).toHaveBeenCalledWith(newUser2);
+  });
+
+  it('does not overwrite an active session when a different auth switch happens during registration', async () => {
+    const deferredProfile = createDeferred();
+    const newUser = {
+      uid: 'uid-new-stale',
+      email: 'stale.new@example.com',
+      displayName: '',
+    };
+
+    mocks.createUserWithEmailAndPassword.mockResolvedValueOnce({
+      user: newUser,
+    });
+    mocks.updateProfile.mockResolvedValueOnce(undefined);
+    mocks.runTransaction.mockImplementation(async (_db, updateFn) =>
+      updateFn({
+        get: async (ref) => {
+          if (ref.id === newUser.uid) {
+            return deferredProfile.promise;
+          }
+          return {
+            data: () => ({
+              patientId: 'LC-uid-b',
+              fullName: 'Patient B',
+              phoneNumber: '555-0200',
+            }),
+          };
+        },
+        set: vi.fn(),
+      }),
+    );
+
+    renderApp();
+    await act(async () => {
+      emitAuthState(null);
+    });
+
+    fireEvent.change(screen.getByLabelText('Full Name'), {
+      target: { value: 'Stale Register' },
+    });
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'stale.new@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.change(screen.getByLabelText('Confirm Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    await act(async () => {
+      emitAuthState(patientB);
+    });
+    expect(await screen.findByText('Hello, Patient B')).toBeInTheDocument();
+
+    await act(async () => {
+      deferredProfile.resolve({ data: () => ({}) });
+    });
+    expect(screen.getByText('Hello, Patient B')).toBeInTheDocument();
+    expect(screen.queryByText('Hello, Stale Register')).not.toBeInTheDocument();
+  });
+
+  it('shows a logout error for the active user and suppresses stale logout errors after account switch', async () => {
+    mocks.signOut.mockRejectedValueOnce(new Error('Network error'));
+
+    renderApp();
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /log out/i }));
+    });
+    expect(
+      await screen.findByText('We could not log you out. Please try again.'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Hello, Patient A')).toBeInTheDocument();
+
+    // Switching to Patient B clears the prior user's dashboard notice.
+    await act(async () => {
+      emitAuthState(patientB);
+    });
+    expect(await screen.findByText('Hello, Patient B')).toBeInTheDocument();
+    expect(
+      screen.queryByText('We could not log you out. Please try again.'),
+    ).not.toBeInTheDocument();
+
+    // Late logout rejection after another patient signed in must not show an error on Patient A.
+    const deferredSignOut = createDeferred();
+    mocks.signOut.mockImplementationOnce(() => deferredSignOut.promise);
+    fireEvent.click(screen.getByRole('button', { name: /log out/i }));
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    await act(async () => {
+      deferredSignOut.reject(new Error('Late logout failure'));
+    });
+    expect(await screen.findByText('Hello, Patient A')).toBeInTheDocument();
+    expect(
+      screen.queryByText('We could not log you out. Please try again.'),
+    ).not.toBeInTheDocument();
+
+    // Fallback logout clear when auth.currentUser becomes null before onAuthStateChanged fires.
+    mocks.signOut.mockImplementationOnce(async () => {
+      mocks.auth.currentUser = null;
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /log out/i }));
+    });
+    expect(await screen.findByText('Welcome Back')).toBeInTheDocument();
+  });
+
+  it("immediately invalidates Patient A's records and pending submission before Patient B's getIdToken resolves", async () => {
+    const deferredTokenB = createDeferred();
+    const deferredAddA = createDeferred();
+    const patientBWithToken = {
+      ...patientB,
+      getIdToken: () => deferredTokenB.promise,
+    };
+    let aFetchCount = 0;
+
+    mocks.addMedicalRecord.mockImplementationOnce(() => deferredAddA.promise);
+    mocks.getMedicalRecords.mockImplementation((user) => {
+      if (user.uid === patientA.uid) {
+        aFetchCount += 1;
+        return Promise.resolve([recordA]);
+      }
+      return Promise.resolve([recordB]);
+    });
+
+    renderApp();
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    await openMedicalRecordsSection();
+    expect(await screen.findByText('Patient A Blood Test')).toBeInTheDocument();
+
+    fillNewRecordForm('Patient A In Flight', '2026-12-24');
+    fireEvent.click(screen.getByRole('button', { name: 'Save Record' }));
+    expect(screen.getByRole('button', { name: 'Saving...' })).toBeDisabled();
+
+    // Switch to Patient B while Patient B's token check is still pending.
+    await act(async () => {
+      emitAuthState(patientBWithToken);
+    });
+    expect(
+      screen.getByText('Loading your LifeCare account...'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Patient A Blood Test')).not.toBeInTheDocument();
+
+    // Patient A's submission resolves before B's token resolves: must NOT trigger a refresh query.
+    await act(async () => {
+      deferredAddA.resolve({ id: 'rec-a-inflight' });
+    });
+    expect(aFetchCount).toBe(1);
+
+    // Finish Patient B's token check and confirm only B's records appear.
+    await act(async () => {
+      deferredTokenB.resolve('token-b');
+    });
+    await openMedicalRecordsSection();
+    expect(await screen.findByText('Patient B X-Ray')).toBeInTheDocument();
+    expect(screen.queryByText('Patient A Blood Test')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('Patient A In Flight'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('invalidates stale Patient A record queries and submissions across A -> B -> A while B token verification is pending', async () => {
+    const staleQueryA = createDeferred();
+    const staleAddA = createDeferred();
+    const freshQueryA = createDeferred();
+    const freshQueryA2 = createDeferred();
+    const deferredTokenB = createDeferred();
+    const deferredTokenB2 = createDeferred();
+    let bTokenCount = 0;
+    const patientBWithToken = {
+      ...patientB,
+      getIdToken: () => {
+        bTokenCount += 1;
+        return bTokenCount === 1
+          ? deferredTokenB.promise
+          : deferredTokenB2.promise;
+      },
+    };
+    let aFetchCount = 0;
+
+    mocks.addMedicalRecord.mockImplementationOnce(() => staleAddA.promise);
+    mocks.getMedicalRecords.mockImplementation((user) => {
+      if (user.uid === patientA.uid) {
+        aFetchCount += 1;
+        if (aFetchCount === 1) return staleQueryA.promise;
+        if (aFetchCount === 2) return freshQueryA.promise;
+        return freshQueryA2.promise;
+      }
+      return Promise.resolve([recordB]);
+    });
+
+    renderApp();
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    await openMedicalRecordsSection();
+    expect(screen.getByText('Loading medical records...')).toBeInTheDocument();
+
+    // Part 1: stale query from Session 1 across A -> B (token check still pending) -> A (Session 3).
+    await act(async () => {
+      emitAuthState(patientBWithToken);
+    });
+    expect(screen.queryByText('Patient A Blood Test')).not.toBeInTheDocument();
+
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(aFetchCount).toBe(2);
+
+    await act(async () => {
+      staleQueryA.resolve([
+        { ...recordA, id: 'rec-stale-s1', title: 'Session 1 Stale Record' },
+      ]);
+    });
+
+    // Late resolution of B's token check must also be ignored.
+    await act(async () => {
+      deferredTokenB.resolve('token-b');
+    });
+
+    await openMedicalRecordsSection();
+    expect(screen.queryByText('Session 1 Stale Record')).not.toBeInTheDocument();
+    expect(screen.queryByText('Patient B X-Ray')).not.toBeInTheDocument();
+    expect(screen.getByText('Loading medical records...')).toBeInTheDocument();
+
+    await act(async () => {
+      freshQueryA.resolve([recordA]);
+    });
+    expect(await screen.findByText('Patient A Blood Test')).toBeInTheDocument();
+    expect(screen.queryByText('Session 1 Stale Record')).not.toBeInTheDocument();
+    expect(screen.queryByText('Patient B X-Ray')).not.toBeInTheDocument();
+
+    // Part 2: stale add submission from Session 3 across A -> B (token pending) -> A (Session 5).
+    fillNewRecordForm('Session 3 Record', '2026-12-25');
+    fireEvent.click(screen.getByRole('button', { name: 'Save Record' }));
+    expect(screen.getByRole('button', { name: 'Saving...' })).toBeDisabled();
+
+    await act(async () => {
+      emitAuthState(patientBWithToken);
+    });
+    expect(screen.queryByText('Patient A Blood Test')).not.toBeInTheDocument();
+
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(aFetchCount).toBe(3);
+
+    // Resolving Session 3's submission must NOT trigger a refresh query in Session 5.
+    await act(async () => {
+      staleAddA.resolve({ id: 'rec-session-3' });
+    });
+    expect(aFetchCount).toBe(3);
+
+    await act(async () => {
+      deferredTokenB2.resolve('token-b-2');
+    });
+
+    await openMedicalRecordsSection();
+    expect(screen.getByText('Loading medical records...')).toBeInTheDocument();
+    await act(async () => {
+      freshQueryA2.resolve([recordA]);
+    });
+    expect(await screen.findByText('Patient A Blood Test')).toBeInTheDocument();
+    expect(screen.queryByText('Session 3 Record')).not.toBeInTheDocument();
+    expect(screen.queryByText('Patient B X-Ray')).not.toBeInTheDocument();
+  });
+
+  it('prevents unsaved profile drafts from crossing accounts on A -> B switch', async () => {
+    renderApp();
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    await openProfileSection();
+    expect(await screen.findByText('555-0100')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Details' }));
+    fireEvent.change(screen.getByLabelText('Full Name'), {
+      target: { value: 'Unsaved Patient A Draft' },
+    });
+    fireEvent.change(screen.getByLabelText('Phone Number'), {
+      target: { value: '555-8888' },
+    });
+
+    await act(async () => {
+      emitAuthState(patientB);
+    });
+    expect(await screen.findByText('555-0200')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Edit Details' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('Unsaved Patient A Draft'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('555-8888')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Details' }));
+    expect(screen.getByLabelText('Full Name')).toHaveValue('Patient B');
+    expect(screen.getByLabelText('Phone Number')).toHaveValue('555-0200');
+  });
+
+  it('throws a clear error when App is rendered without AuthProvider', () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(() => render(<App />)).toThrow(
+      'useAuth must be used within an AuthProvider.',
+    );
+  });
+});
+
+describe('AuthContext Codex review regression fixes', () => {
+  let consoleErrorSpy;
+
+  beforeEach(() => {
+    mocks.auth.currentUser = null;
+    mocks.authListeners.clear();
+    consoleErrorSpy = null;
+
+    mocks.onAuthStateChanged.mockImplementation((_auth, callback) => {
+      mocks.authListeners.add(callback);
+      return () => {
+        mocks.authListeners.delete(callback);
+      };
+    });
+
+    mocks.doc.mockImplementation((_db, collectionName, id) => ({
+      collectionName,
+      id,
+    }));
+
+    mocks.runTransaction.mockImplementation(async (_db, updateFn) =>
+      updateFn({
+        get: async (ref) => ({
+          data: () => ({
+            patientId: `LC-${ref.id}`,
+            fullName: ref.id === patientA.uid ? 'Patient A' : 'Patient B',
+            phoneNumber: ref.id === patientA.uid ? '555-0100' : '555-0200',
+          }),
+        }),
+        set: vi.fn(),
+      }),
+    );
+
+    mocks.updateDoc.mockResolvedValue(undefined);
+    mocks.signInWithEmailAndPassword.mockReset();
+    mocks.createUserWithEmailAndPassword.mockReset();
+    mocks.updateProfile.mockReset();
+    mocks.signOut.mockReset();
+    mocks.signOut.mockImplementation(async () => {
+      emitAuthState(null);
+    });
+    mocks.getMedicalRecords.mockReset();
+    mocks.getMedicalRecords.mockResolvedValue([]);
+    mocks.addMedicalRecord.mockReset();
+    mocks.addMedicalRecord.mockResolvedValue({ id: 'new-rec' });
+  });
+
+  afterEach(() => {
+    if (consoleErrorSpy) {
+      consoleErrorSpy.mockRestore();
+      consoleErrorSpy = null;
+    }
+    mocks.auth.currentUser = null;
+    mocks.authListeners.clear();
+  });
+
+  function renderAuthHarness(sessionListener) {
+    let authApi = null;
+
+    function Consumer() {
+      const auth = useAuth();
+      authApi = auth;
+      return (
+        <div>
+          <span data-testid="auth-loading">{String(auth.authLoading)}</span>
+          <span data-testid="current-uid">{auth.currentUser?.uid || ''}</span>
+          <span data-testid="patient-id">{auth.patientId}</span>
+        </div>
+      );
+    }
+
+    const result = render(
+      <StrictMode>
+        <AuthProvider>
+          <Consumer />
+        </AuthProvider>
+      </StrictMode>,
+    );
+
+    const unsubscribeSession =
+      authApi.subscribeToAuthSessionChange(sessionListener);
+
+    return {
+      ...result,
+      getAuth: () => authApi,
+      unsubscribeSession,
+    };
+  }
+
+  it('FIX 1: ignores pending register resolution after AuthProvider unmounts without state updates or notifications', async () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sessionListener = vi.fn();
+    const deferredCreate = createDeferred();
+    const deferredProfile = createDeferred();
+    const newUser = {
+      uid: 'uid-unmount-reg',
+      email: 'unmount@example.com',
+      displayName: '',
+    };
+
+    mocks.createUserWithEmailAndPassword.mockImplementationOnce(
+      () => deferredCreate.promise,
+    );
+
+    const { unmount, getAuth } = renderAuthHarness(sessionListener);
+    await act(async () => {
+      emitAuthState(null);
+    });
+    sessionListener.mockClear();
+
+    const registerPromise = getAuth().register(
+      'Unmount User',
+      'unmount@example.com',
+      'password123',
+    );
+    unmount();
+
+    await act(async () => {
+      deferredCreate.resolve({ user: newUser });
+    });
+    const registerResult = await registerPromise;
+
+    expect(registerResult).toEqual({ success: false, stale: true });
+    expect(mocks.updateProfile).not.toHaveBeenCalled();
+    expect(mocks.runTransaction).not.toHaveBeenCalled();
+    expect(sessionListener).not.toHaveBeenCalled();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+
+    // Also verify unmounting while profile initialization is in flight.
+    const sessionListener2 = vi.fn();
+    const newUser2 = {
+      uid: 'uid-unmount-reg-2',
+      email: 'unmount2@example.com',
+      displayName: '',
+    };
+    mocks.createUserWithEmailAndPassword.mockResolvedValueOnce({
+      user: newUser2,
+    });
+    mocks.updateProfile.mockResolvedValueOnce(undefined);
+    mocks.runTransaction.mockImplementationOnce(async (_db, updateFn) =>
+      updateFn({
+        get: async () => deferredProfile.promise,
+        set: vi.fn(),
+      }),
+    );
+
+    const second = renderAuthHarness(sessionListener2);
+    await act(async () => {
+      emitAuthState(null);
+    });
+    sessionListener2.mockClear();
+
+    let registerPromise2;
+    await act(async () => {
+      registerPromise2 = second
+        .getAuth()
+        .register('Unmount User 2', 'unmount2@example.com', 'password123');
+    });
+    second.unmount();
+
+    await act(async () => {
+      deferredProfile.resolve({ data: () => ({}) });
+    });
+    expect(await registerPromise2).toEqual({ success: false, stale: true });
+    expect(sessionListener2).not.toHaveBeenCalled();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it('FIX 1: ignores pending profile save resolution and rejection after AuthProvider unmounts', async () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sessionListener = vi.fn();
+    const deferredSaveResolve = createDeferred();
+    mocks.updateDoc.mockImplementationOnce(() => deferredSaveResolve.promise);
+
+    const { unmount, getAuth } = renderAuthHarness(sessionListener);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('LC-uid-a')).toBeInTheDocument();
+    sessionListener.mockClear();
+
+    let savePromise;
+    await act(async () => {
+      savePromise = getAuth().updateProfileDetails({
+        fullName: 'Updated After Unmount',
+        phoneNumber: '555-9999',
+      });
+    });
+    unmount();
+
+    await act(async () => {
+      deferredSaveResolve.resolve();
+    });
+    expect(await savePromise).toEqual({ success: false, stale: true });
+    expect(sessionListener).not.toHaveBeenCalled();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+
+    const sessionListener2 = vi.fn();
+    const deferredSaveReject = createDeferred();
+    mocks.updateDoc.mockImplementationOnce(() => deferredSaveReject.promise);
+
+    const second = renderAuthHarness(sessionListener2);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('LC-uid-a')).toBeInTheDocument();
+    sessionListener2.mockClear();
+
+    let saveRejectPromise;
+    await act(async () => {
+      saveRejectPromise = second.getAuth().updateProfileDetails({
+        fullName: 'Rejected After Unmount',
+        phoneNumber: '555-8888',
+      });
+    });
+    second.unmount();
+
+    await act(async () => {
+      deferredSaveReject.reject({ code: 'permission-denied' });
+    });
+    expect(await saveRejectPromise).toEqual({ success: false, stale: true });
+    expect(sessionListener2).not.toHaveBeenCalled();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it('FIX 1: ignores pending logout rejection after AuthProvider unmounts without state updates or notifications', async () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sessionListener = vi.fn();
+    const deferredSignOut = createDeferred();
+    mocks.signOut.mockImplementationOnce(() => deferredSignOut.promise);
+
+    const { unmount, getAuth } = renderAuthHarness(sessionListener);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('LC-uid-a')).toBeInTheDocument();
+    sessionListener.mockClear();
+
+    const logoutPromise = getAuth().logout();
+    unmount();
+
+    await act(async () => {
+      deferredSignOut.reject(new Error('Sign-out failed after unmount'));
+    });
+    const logoutResult = await logoutPromise;
+
+    expect(logoutResult).toEqual({
+      success: false,
+      cleared: false,
+      stale: true,
+    });
+    expect(sessionListener).not.toHaveBeenCalled();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it('FIX 2: ignores a stale logout rejection (and resolution) after switching A -> B -> A', async () => {
+    const deferredSignOutReject = createDeferred();
+    mocks.getMedicalRecords.mockImplementation(async (user) =>
+      user.uid === patientA.uid ? [recordA] : [recordB],
+    );
+    mocks.signOut.mockImplementationOnce(() => deferredSignOutReject.promise);
+
+    renderApp();
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('Hello, Patient A')).toBeInTheDocument();
+
+    // Start logout in session A, then switch A -> B -> A before it rejects.
+    fireEvent.click(screen.getByRole('button', { name: /log out/i }));
+    await act(async () => {
+      emitAuthState(patientB);
+    });
+    expect(await screen.findByText('Hello, Patient B')).toBeInTheDocument();
+
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('Hello, Patient A')).toBeInTheDocument();
+
+    await act(async () => {
+      deferredSignOutReject.reject(new Error('Stale session A logout failure'));
+    });
+
+    expect(screen.getByText('Hello, Patient A')).toBeInTheDocument();
+    expect(
+      screen.queryByText('We could not log you out. Please try again.'),
+    ).not.toBeInTheDocument();
+    await openMedicalRecordsSection();
+    expect(await screen.findByText('Patient A Blood Test')).toBeInTheDocument();
+
+    // Also verify a stale logout resolution after A -> B -> A does not clear the new A session.
+    const deferredSignOutResolve = createDeferred();
+    mocks.signOut.mockImplementationOnce(() => deferredSignOutResolve.promise);
+    fireEvent.click(screen.getByRole('button', { name: /log out/i }));
+    await act(async () => {
+      emitAuthState(patientB);
+    });
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    mocks.auth.currentUser = null;
+    await act(async () => {
+      deferredSignOutResolve.resolve();
+    });
+
+    expect(screen.getByText('Patient A Blood Test')).toBeInTheDocument();
+    expect(screen.queryByText('Welcome Back')).not.toBeInTheDocument();
+  });
+
+  it('FIX 3: performs only one profile initialization transaction when onAuthStateChanged fires during registration', async () => {
+    const newUser = {
+      uid: 'uid-reg-single',
+      email: 'single.reg@example.com',
+      displayName: '',
+    };
+    const deferredUpdateProfile = createDeferred();
+    const transactionSet = vi.fn();
+
+    mocks.createUserWithEmailAndPassword.mockImplementationOnce(async () => {
+      emitAuthState(newUser);
+      return { user: newUser };
+    });
+    mocks.updateProfile.mockImplementationOnce(
+      () => deferredUpdateProfile.promise,
+    );
+    mocks.runTransaction.mockImplementation(async (_db, updateFn) =>
+      updateFn({
+        get: async () => ({ data: () => ({}) }),
+        set: transactionSet,
+      }),
+    );
+
+    renderApp();
+    await act(async () => {
+      emitAuthState(null);
+    });
+
+    fireEvent.change(screen.getByLabelText('Full Name'), {
+      target: { value: 'Single Init Patient' },
+    });
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'single.reg@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.change(screen.getByLabelText('Confirm Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    // While updateProfile is still pending, onAuthStateChanged must wait instead of calling ensurePatientProfile.
+    await act(async () => {});
+    expect(mocks.createUserWithEmailAndPassword).toHaveBeenCalledTimes(1);
+    expect(mocks.updateProfile).toHaveBeenCalledTimes(1);
+    expect(mocks.runTransaction).toHaveBeenCalledTimes(0);
+
+    await act(async () => {
+      deferredUpdateProfile.resolve();
+    });
+
+    expect(
+      await screen.findByText('Hello, Single Init Patient'),
+    ).toBeInTheDocument();
+    expect(mocks.runTransaction).toHaveBeenCalledTimes(1);
+    expect(transactionSet).toHaveBeenCalledTimes(1);
+    expect(transactionSet).toHaveBeenCalledWith(
+      { collectionName: 'users', id: 'uid-reg-single' },
+      { patientId: 'LC-uid-reg-single', fullName: 'Single Init Patient' },
+      { merge: true },
+    );
+    expect(mocks.getMedicalRecords).toHaveBeenCalledTimes(1);
+
+    await openProfileSection();
+    expect(await screen.findByText('LC-uid-reg-single')).toBeInTheDocument();
+    expect(
+      screen.getAllByText('Single Init Patient').length,
+    ).toBeGreaterThan(0);
+  });
+
+  it('FIX 3: coalesces profile init when auth event arrives during transaction or never arrives during registration', async () => {
+    // Sub-case A: auth event arrives while ensurePatientProfile transaction is pending.
+    const userMidTx = {
+      uid: 'uid-reg-mid-tx',
+      email: 'midtx@example.com',
+      displayName: '',
+    };
+    const deferredTx = createDeferred();
+    const setMidTx = vi.fn();
+
+    mocks.createUserWithEmailAndPassword.mockResolvedValueOnce({
+      user: userMidTx,
+    });
+    mocks.updateProfile.mockResolvedValueOnce(undefined);
+    mocks.runTransaction.mockImplementationOnce(async (_db, updateFn) =>
+      updateFn({
+        get: async () => deferredTx.promise,
+        set: setMidTx,
+      }),
+    );
+
+    renderApp();
+    await act(async () => {
+      emitAuthState(null);
+    });
+
+    fireEvent.change(screen.getByLabelText('Full Name'), {
+      target: { value: 'Mid Tx Patient' },
+    });
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'midtx@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.change(screen.getByLabelText('Confirm Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    await act(async () => {});
+    expect(mocks.runTransaction).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      emitAuthState(userMidTx);
+    });
+    expect(mocks.runTransaction).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      deferredTx.resolve({ data: () => ({}) });
+    });
+
+    expect(await screen.findByText('Hello, Mid Tx Patient')).toBeInTheDocument();
+    expect(mocks.runTransaction).toHaveBeenCalledTimes(1);
+    expect(setMidTx).toHaveBeenCalledWith(
+      { collectionName: 'users', id: 'uid-reg-mid-tx' },
+      { patientId: 'LC-uid-reg-mid-tx', fullName: 'Mid Tx Patient' },
+      { merge: true },
+    );
+
+    // Sub-case B: auth event does not arrive during registration, then arrives afterwards.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /log out/i }));
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create an account' }));
+
+    const userDelayedAuth = {
+      uid: 'uid-reg-delayed',
+      email: 'delayed@example.com',
+      displayName: '',
+    };
+    const setDelayed = vi.fn();
+    mocks.runTransaction.mockClear();
+    mocks.createUserWithEmailAndPassword.mockImplementationOnce(async () => {
+      mocks.auth.currentUser = userDelayedAuth;
+      return { user: userDelayedAuth };
+    });
+    mocks.updateProfile.mockResolvedValueOnce(undefined);
+    mocks.runTransaction.mockImplementationOnce(async (_db, updateFn) =>
+      updateFn({
+        get: async () => ({ data: () => ({}) }),
+        set: setDelayed,
+      }),
+    );
+
+    fireEvent.change(screen.getByLabelText('Full Name'), {
+      target: { value: 'Delayed Auth Patient' },
+    });
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'delayed@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.change(screen.getByLabelText('Confirm Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    expect(
+      await screen.findByText('Hello, Delayed Auth Patient'),
+    ).toBeInTheDocument();
+    expect(mocks.runTransaction).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      emitAuthState(userDelayedAuth);
+    });
+    expect(mocks.runTransaction).toHaveBeenCalledTimes(1);
+    expect(setDelayed).toHaveBeenCalledWith(
+      { collectionName: 'users', id: 'uid-reg-delayed' },
+      { patientId: 'LC-uid-reg-delayed', fullName: 'Delayed Auth Patient' },
+      { merge: true },
+    );
+  });
+
+  it('FIX 3: falls back to initializing the profile once when updateProfile fails after auth event fires', async () => {
+    const newUser = {
+      uid: 'uid-reg-fallback',
+      email: 'fallback@example.com',
+      displayName: '',
+    };
+    const transactionSet = vi.fn();
+
+    mocks.createUserWithEmailAndPassword.mockImplementationOnce(async () => {
+      emitAuthState(newUser);
+      return { user: newUser };
+    });
+    mocks.updateProfile.mockRejectedValueOnce({
+      code: 'auth/network-request-failed',
+    });
+    mocks.runTransaction.mockImplementationOnce(async (_db, updateFn) =>
+      updateFn({
+        get: async () => ({ data: () => ({}) }),
+        set: transactionSet,
+      }),
+    );
+
+    renderApp();
+    await act(async () => {
+      emitAuthState(null);
+    });
+
+    fireEvent.change(screen.getByLabelText('Full Name'), {
+      target: { value: 'Fallback Patient' },
+    });
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'fallback@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.change(screen.getByLabelText('Confirm Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    expect(
+      await screen.findByText('Hello, Fallback Patient'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('Loading your LifeCare account...'),
+    ).not.toBeInTheDocument();
+    expect(mocks.runTransaction).toHaveBeenCalledTimes(1);
+    expect(transactionSet).toHaveBeenCalledWith(
+      { collectionName: 'users', id: 'uid-reg-fallback' },
+      { patientId: 'LC-uid-reg-fallback', fullName: 'Fallback Patient' },
+      { merge: true },
+    );
   });
 });
