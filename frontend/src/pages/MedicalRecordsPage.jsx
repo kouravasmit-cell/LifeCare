@@ -4,25 +4,33 @@ import { useMedicalRecords } from '../hooks/useMedicalRecords';
 
 export function MedicalRecordsPage() {
   const { currentUser, authSessionVersion } = useAuth();
-  const { records, recordsLoading, recordSaving, recordsError, onAddRecord } =
-    useMedicalRecords();
+  const {
+    records,
+    recordsLoading,
+    recordSaving,
+    recordsError,
+    saveError,
+    refreshNotice,
+    refreshRecords,
+    addRecord,
+    clearSaveError,
+  } = useMedicalRecords();
 
   const currentUserUid = currentUser?.uid || null;
 
   return (
-    <>
-      {recordsError && (
-        <p className="records-error" role="alert">
-          {recordsError}
-        </p>
-      )}
-      <MedicalRecords
-        key={`${currentUserUid}:${authSessionVersion}`}
-        records={records}
-        onAddRecord={onAddRecord}
-        loading={recordSaving || recordsLoading}
-      />
-    </>
+    <MedicalRecords
+      key={`${currentUserUid}:${authSessionVersion}`}
+      records={records}
+      recordsLoading={recordsLoading}
+      recordSaving={recordSaving}
+      recordsError={recordsError}
+      saveError={saveError}
+      refreshNotice={refreshNotice}
+      onRefresh={refreshRecords}
+      onAddRecord={addRecord}
+      onClearSaveError={clearSaveError}
+    />
   );
 }
 

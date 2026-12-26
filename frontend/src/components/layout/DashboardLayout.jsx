@@ -1,7 +1,7 @@
+import { useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 
 import { useAuth } from '../../hooks/useAuth';
-import { useMedicalRecords } from '../../hooks/useMedicalRecords';
 
 const DASHBOARD_NAV_ITEMS = [
   { to: '/dashboard', label: 'Overview', icon: '⌂', end: true },
@@ -17,7 +17,7 @@ const ROUTE_TITLES = new Map(
 
 export function DashboardLayout() {
   const { currentUser, profileDetails, logout } = useAuth();
-  const { dashboardNotice, setDashboardNotice } = useMedicalRecords();
+  const [dashboardNotice, setDashboardNotice] = useState('');
   const location = useLocation();
   const navigate = useNavigate();
 

@@ -37,14 +37,21 @@ vi.mock('firebase/firestore', () => ({
   updateDoc: mocks.updateDoc,
 }));
 
-vi.mock('./services/medicalRecordsService', () => ({
-  addMedicalRecord: mocks.addMedicalRecord,
-  getMedicalRecords: mocks.getMedicalRecords,
-}));
+vi.mock('./services/medicalRecordsService', async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    addMedicalRecord: mocks.addMedicalRecord,
+    getMedicalRecords: mocks.getMedicalRecords,
+  };
+});
 
 import { AuthProvider } from './context/AuthContext.jsx';
+import { MedicalRecordsProvider } from './context/MedicalRecordsContext.jsx';
 import { useAuth } from './hooks/useAuth.js';
+import { useMedicalRecords } from './hooks/useMedicalRecords.js';
 import { appRoutes } from './routes/appRoutes.jsx';
+import { AppRouter } from './routes/AppRouter.jsx';
 import App from './App.jsx';
 
 const patientA = {
@@ -2524,5 +2531,454 @@ describe('Phase 2 React Router navigation and route guards', () => {
     expect(validQuery.router.state.location.search).toBe('?tab=recent&page=2');
     expect(validQuery.router.state.location.hash).toBe('#history');
     validQuery.unmount();
+  });
+});
+
+describe('Phase 3 MedicalRecordsProvider reliability and lifecycle', () => {
+  let consoleErrorSpy;
+
+  beforeEach(() => {
+    window.history.pushState({}, '', '/');
+    mocks.auth.currentUser = null;
+    mocks.authListeners.clear();
+    consoleErrorSpy = null;
+
+    mocks.onAuthStateChanged.mockImplementation((_auth, callback) => {
+      mocks.authListeners.add(callback);
+      return () => {
+        mocks.authListeners.delete(callback);
+      };
+    });
+
+    mocks.doc.mockImplementation((_db, collectionName, id) => ({
+      collectionName,
+      id,
+    }));
+
+    mocks.runTransaction.mockImplementation(async (_db, updateFn) =>
+      updateFn({
+        get: async (ref) => ({
+          data: () => ({
+            patientId: `LC-${ref.id}`,
+            fullName: ref.id === patientA.uid ? 'Patient A' : 'Patient B',
+            phoneNumber: ref.id === patientA.uid ? '555-0100' : '555-0200',
+          }),
+        }),
+        set: vi.fn(),
+      }),
+    );
+
+    mocks.updateDoc.mockResolvedValue(undefined);
+    mocks.signInWithEmailAndPassword.mockReset();
+    mocks.createUserWithEmailAndPassword.mockReset();
+    mocks.updateProfile.mockReset();
+    mocks.signOut.mockReset();
+    mocks.signOut.mockImplementation(async () => {
+      emitAuthState(null);
+    });
+    mocks.getMedicalRecords.mockReset();
+    mocks.getMedicalRecords.mockResolvedValue([]);
+    mocks.addMedicalRecord.mockReset();
+    mocks.addMedicalRecord.mockResolvedValue({ id: 'new-rec' });
+  });
+
+  afterEach(() => {
+    if (consoleErrorSpy) {
+      consoleErrorSpy.mockRestore();
+      consoleErrorSpy = null;
+    }
+    mocks.auth.currentUser = null;
+    mocks.authListeners.clear();
+  });
+
+  it('throws a clear error when useMedicalRecords is used outside MedicalRecordsProvider', () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    function BareConsumer() {
+      useMedicalRecords();
+      return null;
+    }
+
+    expect(() => render(<BareConsumer />)).toThrow(
+      'useMedicalRecords must be used within a MedicalRecordsProvider.',
+    );
+  });
+
+  it('handles partial save (saved_refresh_failed) without showing save error and Retry only reads', async () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let fetchCount = 0;
+    mocks.getMedicalRecords.mockImplementation(async () => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        return [recordA];
+      }
+      if (fetchCount === 2) {
+        throw new Error('Transient post-add refresh failure');
+      }
+      return [recordA, recordAPending];
+    });
+    mocks.addMedicalRecord.mockResolvedValueOnce({ id: 'rec-a2' });
+
+    renderMemoryApp(['/dashboard/medical-records']);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('Patient A Blood Test')).toBeInTheDocument();
+
+    fillNewRecordForm('Patient A Pending Record', '2026-12-20');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save Record' }));
+    });
+
+    expect(mocks.addMedicalRecord).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByText(
+        /Your record was saved, but we could not refresh the list right now/i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('Unable to save medical record. Please try again.'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Record Title')).not.toBeInTheDocument();
+    expect(screen.getByText('Patient A Blood Test')).toBeInTheDocument();
+
+    // Retry must call only getMedicalRecords, never addMedicalRecord again.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    });
+    expect(mocks.addMedicalRecord).toHaveBeenCalledTimes(1);
+    expect(fetchCount).toBe(3);
+    expect(
+      await screen.findByText('Patient A Pending Record'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Your record was saved, but we could not refresh/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('keeps form open with draft on genuine save failure and does not trigger refresh', async () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mocks.getMedicalRecords.mockResolvedValueOnce([recordA]);
+    mocks.addMedicalRecord.mockRejectedValueOnce({ code: 'permission-denied' });
+
+    renderMemoryApp(['/dashboard/medical-records']);
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(await screen.findByText('Patient A Blood Test')).toBeInTheDocument();
+
+    fillNewRecordForm('Keep My Draft', '2026-12-20');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save Record' }));
+    });
+
+    expect(
+      await screen.findByText(
+        'You do not have permission to access these medical records.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText('Record Title')).toHaveValue('Keep My Draft');
+    expect(mocks.getMedicalRecords).toHaveBeenCalledTimes(1);
+  });
+
+  it('prevents an older superseded refresh request from clearing a newer request loading state', async () => {
+    const request1 = createDeferred();
+    const request2 = createDeferred();
+    let callCount = 0;
+
+    mocks.getMedicalRecords.mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) return request1.promise;
+      return request2.promise;
+    });
+
+    let recordsApi = null;
+    function Consumer() {
+      recordsApi = useMedicalRecords();
+      return (
+        <span data-testid="records-loading">
+          {String(recordsApi.recordsLoading)}
+        </span>
+      );
+    }
+
+    render(
+      <StrictMode>
+        <AuthProvider>
+          <MedicalRecordsProvider>
+            <Consumer />
+          </MedicalRecordsProvider>
+        </AuthProvider>
+      </StrictMode>,
+    );
+
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(screen.getByTestId('records-loading')).toHaveTextContent('true');
+
+    // Start request 2 while request 1 is still pending.
+    let refreshPromise;
+    await act(async () => {
+      refreshPromise = recordsApi.refreshRecords();
+    });
+    expect(callCount).toBe(2);
+    expect(screen.getByTestId('records-loading')).toHaveTextContent('true');
+
+    // Resolving superseded request 1 must NOT clear request 2's loading state.
+    await act(async () => {
+      request1.resolve([{ ...recordA, title: 'Outdated Request 1' }]);
+    });
+    expect(screen.getByTestId('records-loading')).toHaveTextContent('true');
+
+    await act(async () => {
+      request2.resolve([recordA]);
+      await refreshPromise;
+    });
+    expect(screen.getByTestId('records-loading')).toHaveTextContent('false');
+    expect(recordsApi.records).toEqual([recordA]);
+  });
+
+  it('ignores pending reads and submissions that settle after MedicalRecordsProvider unmounts', async () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const deferredRead = createDeferred();
+    const deferredAdd = createDeferred();
+    mocks.getMedicalRecords.mockImplementationOnce(() => deferredRead.promise);
+    mocks.addMedicalRecord.mockImplementationOnce(() => deferredAdd.promise);
+
+    let recordsApi = null;
+    function Consumer() {
+      recordsApi = useMedicalRecords();
+      return <span>{String(recordsApi.recordsLoading)}</span>;
+    }
+
+    const first = render(
+      <StrictMode>
+        <AuthProvider>
+          <MedicalRecordsProvider>
+            <Consumer />
+          </MedicalRecordsProvider>
+        </AuthProvider>
+      </StrictMode>,
+    );
+
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(mocks.getMedicalRecords).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    await act(async () => {
+      deferredRead.resolve([recordA]);
+    });
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+
+    // Pending addMedicalRecord settling after unmount must return stale and skip follow-up read.
+    mocks.getMedicalRecords.mockClear();
+    mocks.getMedicalRecords.mockResolvedValueOnce([recordA]);
+    const second = render(
+      <StrictMode>
+        <AuthProvider>
+          <MedicalRecordsProvider>
+            <Consumer />
+          </MedicalRecordsProvider>
+        </AuthProvider>
+      </StrictMode>,
+    );
+
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(mocks.getMedicalRecords).toHaveBeenCalledTimes(1);
+
+    let addPromise;
+    await act(async () => {
+      addPromise = recordsApi.addRecord({
+        title: 'After Unmount Record',
+        category: 'Laboratory Report',
+        doctorName: '',
+        hospitalName: '',
+        visitDate: '2026-12-20',
+        diagnosis: '',
+      });
+    });
+    second.unmount();
+
+    await act(async () => {
+      deferredAdd.resolve({ id: 'rec-after-unmount' });
+    });
+    expect(await addPromise).toEqual({ status: 'stale' });
+    expect(mocks.getMedicalRecords).toHaveBeenCalledTimes(1);
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it('returns saved_refresh_failed (never stale) and closes form when an overlapping refresh supersedes a successful write', async () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const deferredAdd = createDeferred();
+    const deferredOverlappingRefresh = createDeferred();
+    let getCalls = 0;
+
+    mocks.getMedicalRecords.mockImplementation(() => {
+      getCalls += 1;
+      if (getCalls === 1) {
+        return Promise.reject(new Error('Initial load failed'));
+      }
+      if (getCalls === 2) {
+        return deferredOverlappingRefresh.promise;
+      }
+      return Promise.resolve([recordA, recordAPending]);
+    });
+    mocks.addMedicalRecord.mockImplementationOnce(() => deferredAdd.promise);
+
+    let recordsApi = null;
+    function CaptureApi() {
+      recordsApi = useMedicalRecords();
+      return null;
+    }
+
+    const router = createMemoryRouter(appRoutes, {
+      initialEntries: ['/dashboard/medical-records'],
+    });
+    render(
+      <StrictMode>
+        <AuthProvider>
+          <MedicalRecordsProvider>
+            <CaptureApi />
+            <AppRouter router={router} />
+          </MedicalRecordsProvider>
+        </AuthProvider>
+      </StrictMode>,
+    );
+
+    // 1. Wait for initial load error and Retry button.
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(
+      await screen.findByText(
+        'Unable to load medical records. Please try again.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+
+    // 2-4. Open Add Record form and start saving while keeping Firestore write pending.
+    fillNewRecordForm('Race Safe Record', '2026-12-20');
+    fireEvent.click(screen.getByRole('button', { name: 'Save Record' }));
+    expect(screen.getByRole('button', { name: 'Saving...' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeDisabled();
+
+    // 5. Trigger an overlapping refresh directly through the provider path.
+    let overlappingRefreshPromise;
+    await act(async () => {
+      overlappingRefreshPromise = recordsApi.refreshRecords();
+    });
+    expect(getCalls).toBe(2);
+
+    // 6. Resolve the Firestore write successfully.
+    await act(async () => {
+      deferredAdd.resolve({ id: 'rec-race-safe' });
+    });
+
+    // Resolve the overlapping refresh that predated the write.
+    await act(async () => {
+      deferredOverlappingRefresh.resolve([recordA]);
+      await overlappingRefreshPromise;
+    });
+
+    // 7-8. Must report saved/refresh-needed, never stale or save-failed, and close/reset the form.
+    expect(
+      await screen.findByText(
+        /Your record was saved, but we could not refresh the list right now/i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('Unable to save medical record. Please try again.'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Record Title')).not.toBeInTheDocument();
+
+    // 9-10. Retry must only call getMedicalRecords; addMedicalRecord was called exactly once.
+    const addCallsBeforeRetry = mocks.addMedicalRecord.mock.calls.length;
+    expect(addCallsBeforeRetry).toBe(1);
+    const getCallsBeforeRetry = getCalls;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    });
+    expect(getCalls).toBe(getCallsBeforeRetry + 1);
+    expect(mocks.addMedicalRecord).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByText('Patient A Pending Record'),
+    ).toBeInTheDocument();
+  });
+
+  it('also returns saved_refresh_failed when a post-save read is superseded by a concurrent refresh', async () => {
+    const deferredPostSaveRead = createDeferred();
+    const deferredOverlappingRefresh = createDeferred();
+    let getCalls = 0;
+
+    mocks.getMedicalRecords.mockImplementation(() => {
+      getCalls += 1;
+      if (getCalls === 1) return Promise.resolve([recordA]);
+      if (getCalls === 2) return deferredPostSaveRead.promise;
+      return deferredOverlappingRefresh.promise;
+    });
+    mocks.addMedicalRecord.mockResolvedValueOnce({ id: 'rec-post-read-race' });
+
+    let recordsApi = null;
+    function Consumer() {
+      recordsApi = useMedicalRecords();
+      return null;
+    }
+
+    render(
+      <StrictMode>
+        <AuthProvider>
+          <MedicalRecordsProvider>
+            <Consumer />
+          </MedicalRecordsProvider>
+        </AuthProvider>
+      </StrictMode>,
+    );
+
+    await act(async () => {
+      emitAuthState(patientA);
+    });
+    expect(getCalls).toBe(1);
+
+    let addPromise;
+    await act(async () => {
+      addPromise = recordsApi.addRecord({
+        title: 'Post Save Race',
+        category: 'Laboratory Report',
+        doctorName: '',
+        hospitalName: '',
+        visitDate: '2026-12-20',
+        diagnosis: '',
+      });
+    });
+    expect(getCalls).toBe(2);
+
+    // Supersede the post-save read with a concurrent refresh before the post-save read resolves.
+    let refreshPromise;
+    await act(async () => {
+      refreshPromise = recordsApi.refreshRecords();
+    });
+    expect(getCalls).toBe(3);
+
+    await act(async () => {
+      deferredPostSaveRead.resolve([recordA, recordAPending]);
+    });
+    expect(await addPromise).toMatchObject({
+      status: 'saved_refresh_failed',
+    });
+    expect(recordsApi.refreshNotice).toMatch(/Your record was saved/i);
+    expect(recordsApi.saveError).toBe('');
+    // Superseded post-save read must NOT overwrite records state.
+    expect(recordsApi.records).toEqual([recordA]);
+
+    await act(async () => {
+      deferredOverlappingRefresh.resolve([recordA, recordAPending]);
+      await refreshPromise;
+    });
+    expect(mocks.addMedicalRecord).toHaveBeenCalledTimes(1);
+    expect(recordsApi.records).toEqual([recordA, recordAPending]);
   });
 });
