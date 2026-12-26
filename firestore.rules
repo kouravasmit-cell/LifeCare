@@ -1,11 +1,10 @@
-
 rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
 
     // =====================================
-    // USER PROFILE SECURITY
+    // USER PROFILE SECURITY (Patient Owned)
     // =====================================
 
     match /users/{userId} {
@@ -80,7 +79,9 @@ service cloud.firestore {
 
 
     // =====================================
-    // MEDICAL RECORD SECURITY
+    // MEDICAL RECORD SECURITY (Patient Owned)
+    // Doctors must NEVER read medicalRecords directly from client SDK.
+    // All doctor access occurs via trusted server-side backend API.
     // =====================================
 
     match /medicalRecords/{recordId} {
@@ -152,6 +153,82 @@ service cloud.firestore {
 
       // Patients cannot edit or delete submitted records.
       allow update, delete: if false;
+    }
+
+
+    // =====================================
+    // DOCTOR PROFILES (Server-Managed Writes)
+    // =====================================
+
+    match /doctors/{doctorUid} {
+      // Doctors can read only their own profile; all writes go through trusted backend.
+      allow read: if request.auth != null
+        && request.auth.uid == doctorUid;
+      allow write: if false;
+    }
+
+
+    // =====================================
+    // PUBLIC VERIFIED DOCTOR DIRECTORY (Minimal Projection)
+    // =====================================
+
+    match /doctorDirectory/{doctorUid} {
+      // Minimal public projection published by backend only when status == verified.
+      allow read: if request.auth != null
+        && resource.data.status == 'verified';
+      allow write: if false;
+    }
+
+
+    // =====================================
+    // DOCTOR VERIFICATION REQUESTS (Server-Only)
+    // =====================================
+
+    match /doctorVerificationRequests/{requestId} {
+      allow read, write: if false;
+    }
+
+
+    // =====================================
+    // PATIENT CONSENTS (Server-Managed Writes)
+    // =====================================
+
+    match /patientConsents/{consentId} {
+      // Only the owning patient may read their consent metadata directly.
+      // Doctors must use the authenticated backend API (never direct SDK reads),
+      // so revoked/expired consent metadata is not exposed to doctor clients.
+      allow read: if request.auth != null
+        && request.auth.uid == resource.data.patientUid;
+      allow write: if false;
+    }
+
+
+    // =====================================
+    // TRUSTED ADMINISTRATOR STATUS (Server-Only)
+    // Clients can never read, create, modify, or delete admin activation records.
+    // =====================================
+
+    match /admins/{adminUid} {
+      allow read, write: if false;
+    }
+
+
+    // =====================================
+    // AUDIT LOGS (Server-Only Append-Only)
+    // Clients can never read, create, modify, or delete audit events directly.
+    // =====================================
+
+    match /auditLogs/{eventId} {
+      allow read, write: if false;
+    }
+
+
+    // =====================================
+    // DEFAULT DENY
+    // =====================================
+
+    match /{document=**} {
+      allow read, write: if false;
     }
 
   }

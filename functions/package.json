@@ -1,0 +1,26 @@
+{
+  "name": "lifecare-functions",
+  "private": true,
+  "description": "LifeCare Phase 4 trusted server-side backend (Cloud Functions Gen 2, local emulator dev)",
+  "main": "index.js",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "test": "node --test test/api.test.js",
+    "test:rules": "node --test test/rules.test.js",
+    "lint": "node ../frontend/node_modules/eslint/bin/eslint.js --config eslint.config.js index.js src scripts test",
+    "seed:emulator": "node scripts/seedEmulator.js",
+    "bootstrap:admin": "node scripts/bootstrapAdmin.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "firebase-admin": "^13.5.0",
+    "firebase-functions": "^6.6.0"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^13.5.1"
+  }
+}

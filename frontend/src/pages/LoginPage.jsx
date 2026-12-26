@@ -96,6 +96,12 @@ export function LoginPage() {
             Create an account
           </Link>
         </p>
+        <p className="login-text">
+          Are you a doctor?{' '}
+          <Link className="mode-switch" to="/doctor/login">
+            Doctor portal sign in
+          </Link>
+        </p>
         <p className="privacy-text">Your health journey deserves secure care.</p>
       </section>
     </main>

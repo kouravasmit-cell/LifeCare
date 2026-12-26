@@ -14,6 +14,7 @@ import {
 
 import { auth, db } from '../firebase/firebase';
 import { AuthContext } from '../hooks/useAuth';
+import { registerDoctorProfile } from '../services/doctorService';
 
 const INVALID_SESSION_AUTH_CODES = new Set([
   'auth/invalid-refresh-token',
@@ -123,6 +124,8 @@ export function AuthProvider({ children }) {
   const [currentUser, setCurrentUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authSessionVersion, setAuthSessionVersion] = useState(0);
+  const [userRole, setUserRole] = useState(null);
+  const [doctorStatus, setDoctorStatus] = useState(null);
   const [patientId, setPatientId] = useState('');
   const [patientProfileError, setPatientProfileError] = useState('');
   const [profileDetails, setProfileDetails] = useState({
@@ -144,6 +147,7 @@ export function AuthProvider({ children }) {
   const lastAuthUidRef = useRef(null);
   const authSessionListenersRef = useRef(new Set());
   const activeRegistrationRef = useRef(null);
+  const activeDoctorRegistrationRef = useRef(null);
 
   const isOperationActive = useCallback(
     (mountGeneration) =>
@@ -256,12 +260,19 @@ export function AuthProvider({ children }) {
 
       if (!user) {
         setCurrentUser(null);
+        setUserRole(null);
+        setDoctorStatus(null);
         setAuthLoading(false);
         return;
       }
 
       setCurrentUser(null);
+      setUserRole(null);
+      setDoctorStatus(null);
       setAuthLoading(true);
+
+      let resolvedRole = 'patient';
+      let resolvedDoctorStatus = null;
 
       if (typeof user.getIdToken === 'function') {
         try {
@@ -285,6 +296,8 @@ export function AuthProvider({ children }) {
             advanceAuthSession(null, false);
             resetProfileForUid(null);
             setCurrentUser(null);
+            setUserRole(null);
+            setDoctorStatus(null);
             setAuthLoading(false);
             try {
               await signOut(auth);
@@ -305,7 +318,55 @@ export function AuthProvider({ children }) {
         }
       }
 
+      // Check custom claims strictly as a UI routing hint (never as authorization).
+      if (typeof user.getIdTokenResult === 'function') {
+        try {
+          const tokenResult = await user.getIdTokenResult();
+          const claimRole = tokenResult?.claims?.role;
+          if (claimRole === 'doctor' || claimRole === 'admin') {
+            resolvedRole = claimRole;
+            resolvedDoctorStatus = tokenResult?.claims?.doctorStatus || null;
+          }
+        } catch {
+          // Fall back to patient hint only when claim inspection fails.
+        }
+
+        if (
+          !isActive ||
+          !isOperationActive(effectMountGeneration) ||
+          currentEvent !== authEventRef.current ||
+          currentProfileEvent !== profileLoadVersionRef.current
+        ) {
+          return;
+        }
+      }
+
+      const matchedDoctorRegistration = isMatchingRegistration(
+        activeDoctorRegistrationRef.current,
+        user,
+      )
+        ? activeDoctorRegistrationRef.current
+        : null;
+
+      if (matchedDoctorRegistration) {
+        if (!matchedDoctorRegistration.uid) {
+          matchedDoctorRegistration.uid = nextUserUid;
+        }
+        setCurrentUser(user);
+        setUserRole('doctor');
+        setDoctorStatus('pending');
+        // Never auto-provision a patient profile (users/{uid}) during doctor signup.
+        return;
+      }
+
       setCurrentUser(user);
+      setUserRole(resolvedRole);
+      setDoctorStatus(resolvedDoctorStatus);
+
+      if (resolvedRole !== 'patient') {
+        setAuthLoading(false);
+        return;
+      }
       try {
         let profilePromise = null;
         if (matchedRegistration) {
@@ -384,6 +445,7 @@ export function AuthProvider({ children }) {
       profileLoadVersionRef.current += 1;
       profileSaveVersionRef.current += 1;
       clearPendingRegistration();
+      activeDoctorRegistrationRef.current = null;
       unsubscribe();
     };
   }, [
@@ -507,6 +569,8 @@ export function AuthProvider({ children }) {
             typeof profile.phoneNumber === 'string' ? profile.phoneNumber : '',
         });
         setAuthLoading(false);
+        setUserRole('patient');
+        setDoctorStatus(null);
         setCurrentUser(result.user);
         return { success: true, user: result.user };
       } catch (error) {
@@ -525,6 +589,124 @@ export function AuthProvider({ children }) {
     },
     [advanceAuthSession, clearPendingRegistration, isOperationActive],
   );
+
+  const registerDoctor = useCallback(
+    async (profileData) => {
+      const cleanEmail = (profileData?.email || '').trim();
+      const cleanName = (profileData?.fullName || '').trim();
+      const password = profileData?.password || '';
+      const startMountGeneration = mountGenerationRef.current;
+      const startAuthEvent = authEventRef.current;
+
+      const doctorReg = {
+        email: cleanEmail.toLowerCase(),
+        uid: null,
+      };
+      activeDoctorRegistrationRef.current = doctorReg;
+
+      let createdUser = null;
+      try {
+        const result = await createUserWithEmailAndPassword(
+          auth,
+          cleanEmail,
+          password,
+        );
+        createdUser = result.user;
+        doctorReg.uid = createdUser.uid;
+        if (!isOperationActive(startMountGeneration)) {
+          return { success: false, stale: true };
+        }
+
+        await updateProfile(createdUser, { displayName: cleanName });
+        if (!isOperationActive(startMountGeneration)) {
+          return { success: false, stale: true };
+        }
+
+        const apiResult = await registerDoctorProfile(createdUser, {
+          ...profileData,
+          fullName: cleanName,
+        });
+        if (!isOperationActive(startMountGeneration)) {
+          return { success: false, stale: true };
+        }
+
+        // Refresh ID token to receive the server-assigned { role: 'doctor', doctorStatus: 'pending' } claim.
+        if (typeof createdUser.getIdToken === 'function') {
+          await createdUser.getIdToken(true);
+        }
+
+        if (
+          authEventRef.current !== startAuthEvent &&
+          activeProfileUidRef.current !== createdUser.uid
+        ) {
+          return { success: false, stale: true };
+        }
+
+        if (activeProfileUidRef.current !== createdUser.uid) {
+          hasReceivedAuthStateRef.current = true;
+          lastAuthUidRef.current = createdUser.uid;
+          advanceAuthSession(createdUser.uid, true);
+          activeProfileUidRef.current = createdUser.uid;
+        }
+
+        profileLoadVersionRef.current += 1;
+        setUserRole('doctor');
+        setDoctorStatus(apiResult?.doctor?.status || 'pending');
+        setCurrentUser(createdUser);
+        setAuthLoading(false);
+        return { success: true, user: createdUser, doctor: apiResult?.doctor };
+      } catch (error) {
+        if (!isOperationActive(startMountGeneration)) {
+          return { success: false, stale: true };
+        }
+
+        // Avoid leaving an orphaned unconfigured Auth account signed in if backend registration fails.
+        if (createdUser && auth.currentUser?.uid === createdUser.uid) {
+          try {
+            await signOut(auth);
+          } catch {
+            // Best effort cleanup only.
+          }
+        }
+
+        return {
+          success: false,
+          error,
+          message:
+            error?.code?.startsWith?.('auth/')
+              ? getAuthErrorMessage(error)
+              : error?.message ||
+                'Unable to complete doctor registration. Please try again.',
+        };
+      } finally {
+        if (activeDoctorRegistrationRef.current === doctorReg) {
+          activeDoctorRegistrationRef.current = null;
+        }
+      }
+    },
+    [advanceAuthSession, isOperationActive],
+  );
+
+  const refreshAuthClaims = useCallback(async () => {
+    if (!isMountedRef.current || !auth.currentUser) {
+      return null;
+    }
+    const startMountGeneration = mountGenerationRef.current;
+    if (typeof auth.currentUser.getIdTokenResult !== 'function') {
+      return null;
+    }
+    const tokenResult = await auth.currentUser.getIdTokenResult(true);
+    if (!isOperationActive(startMountGeneration)) {
+      return null;
+    }
+    const claimRole = tokenResult?.claims?.role;
+    const nextRole =
+      claimRole === 'doctor' || claimRole === 'admin' ? claimRole : 'patient';
+    const nextStatus = tokenResult?.claims?.doctorStatus || null;
+    setUserRole(nextRole);
+    setDoctorStatus(nextStatus);
+    return { role: nextRole, doctorStatus: nextStatus };
+  }, [isOperationActive]);
 
   const logout = useCallback(async () => {
     const startMountGeneration = mountGenerationRef.current;
@@ -554,6 +736,8 @@ export function AuthProvider({ children }) {
           advanceAuthSession(null, false);
           resetProfileForUid(null);
           setCurrentUser(null);
+          setUserRole(null);
+          setDoctorStatus(null);
           setAuthLoading(false);
         }
         return { success: true, cleared: true };
@@ -683,6 +867,8 @@ export function AuthProvider({ children }) {
       currentUser,
       authLoading,
       authSessionVersion,
+      userRole,
+      doctorStatus,
       patientId,
       patientProfileError,
       profileDetails,
@@ -692,6 +878,8 @@ export function AuthProvider({ children }) {
       subscribeToAuthSessionChange,
       login,
       register,
+      registerDoctor,
+      refreshAuthClaims,
       logout,
       updateProfileDetails,
       clearProfileMessage,
@@ -700,6 +888,8 @@ export function AuthProvider({ children }) {
       currentUser,
       authLoading,
       authSessionVersion,
+      userRole,
+      doctorStatus,
       patientId,
       patientProfileError,
       profileDetails,
@@ -709,6 +899,8 @@ export function AuthProvider({ children }) {
       subscribeToAuthSessionChange,
       login,
       register,
+      registerDoctor,
+      refreshAuthClaims,
       logout,
       updateProfileDetails,
       clearProfileMessage,

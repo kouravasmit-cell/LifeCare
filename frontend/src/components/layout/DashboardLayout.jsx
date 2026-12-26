@@ -7,6 +7,8 @@ const DASHBOARD_NAV_ITEMS = [
   { to: '/dashboard', label: 'Overview', icon: '⌂', end: true },
   { to: '/dashboard/profile', label: 'My Profile', icon: '◉' },
   { to: '/dashboard/medical-records', label: 'Medical Records', icon: '▤' },
+  { to: '/dashboard/find-doctors', label: 'Find Doctors', icon: '⊕' },
+  { to: '/dashboard/consents', label: 'My Consents', icon: '✓' },
   { to: '/dashboard/upload-reports', label: 'Upload Reports', icon: '↑' },
   { to: '/dashboard/doctor-information', label: 'Doctor Information', icon: '+' },
 ];

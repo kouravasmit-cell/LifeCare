@@ -1,0 +1,124 @@
+'use strict';
+
+const ROLES = Object.freeze({
+  PATIENT: 'patient',
+  DOCTOR: 'doctor',
+  ADMIN: 'admin',
+});
+
+const DOCTOR_STATUSES = Object.freeze({
+  PENDING: 'pending',
+  VERIFIED: 'verified',
+  REJECTED: 'rejected',
+  SUSPENDED: 'suspended',
+});
+
+const CONSENT_STATUSES = Object.freeze({
+  ACTIVE: 'active',
+  REVOKED: 'revoked',
+});
+
+// Per approved Phase 4 policy: explicit scopes only (no unrestricted "all" scope).
+const CONSENT_SCOPES = Object.freeze({
+  CATEGORIES: 'categories',
+  RECORDS: 'records',
+});
+
+const MAX_CONSENT_DURATION_DAYS = 365;
+const MAX_CONSENT_DURATION_MS = MAX_CONSENT_DURATION_DAYS * 24 * 60 * 60 * 1000;
+const MAX_ALLOWED_RECORD_IDS = 50;
+
+const MEDICAL_RECORD_CATEGORIES = Object.freeze([
+  'Laboratory Report',
+  'Prescription',
+  'Radiology & Scans',
+  'Consultation',
+  'Vaccination',
+  'Other',
+]);
+
+const AUDIT_EVENT_TYPES = Object.freeze({
+  DOCTOR_REGISTERED: 'DOCTOR_REGISTERED',
+  VERIFICATION_SUBMITTED: 'VERIFICATION_SUBMITTED',
+  VERIFICATION_APPROVED: 'VERIFICATION_APPROVED',
+  VERIFICATION_REJECTED: 'VERIFICATION_REJECTED',
+  DOCTOR_SUSPENDED: 'DOCTOR_SUSPENDED',
+  CONSENT_GRANTED: 'CONSENT_GRANTED',
+  CONSENT_REVOKED: 'CONSENT_REVOKED',
+  RECORD_ACCESS_GRANTED: 'RECORD_ACCESS_GRANTED',
+  RECORD_ACCESS_DENIED: 'RECORD_ACCESS_DENIED',
+  EXPIRED_CONSENT_ATTEMPT: 'EXPIRED_CONSENT_ATTEMPT',
+  ADMIN_ACTION: 'ADMIN_ACTION',
+  ADMIN_BOOTSTRAP_INITIATED: 'ADMIN_BOOTSTRAP_INITIATED',
+  ADMIN_BOOTSTRAP_COMPLETED: 'ADMIN_BOOTSTRAP_COMPLETED',
+  ADMIN_BOOTSTRAP_FAILED: 'ADMIN_BOOTSTRAP_FAILED',
+  ADMIN_REVOKE_INITIATED: 'ADMIN_REVOKE_INITIATED',
+  ADMIN_REVOKED: 'ADMIN_REVOKED',
+  ADMIN_REVOKE_FAILED: 'ADMIN_REVOKE_FAILED',
+  ADMIN_ROLLBACK_INITIATED: 'ADMIN_ROLLBACK_INITIATED',
+  ADMIN_ROLLBACK_COMPLETED: 'ADMIN_ROLLBACK_COMPLETED',
+  ADMIN_ROLLBACK_FAILED: 'ADMIN_ROLLBACK_FAILED',
+});
+
+const ADMIN_STATUSES = Object.freeze({
+  ACTIVE: 'active',
+  PENDING_ACTIVATION: 'pending_activation',
+  PENDING_REVOCATION: 'pending_revocation',
+  PENDING_ROLLBACK: 'pending_rollback',
+  REVOKED: 'revoked',
+  FAILED: 'failed',
+});
+
+const COLLECTIONS = Object.freeze({
+  USERS: 'users',
+  MEDICAL_RECORDS: 'medicalRecords',
+  DOCTORS: 'doctors',
+  DOCTOR_DIRECTORY: 'doctorDirectory',
+  VERIFICATION_REQUESTS: 'doctorVerificationRequests',
+  PATIENT_CONSENTS: 'patientConsents',
+  AUDIT_LOGS: 'auditLogs',
+  ADMINS: 'admins',
+});
+
+const ALLOWED_DOCTOR_TRANSITIONS = Object.freeze({
+  [DOCTOR_STATUSES.PENDING]: [
+    DOCTOR_STATUSES.VERIFIED,
+    DOCTOR_STATUSES.REJECTED,
+  ],
+  [DOCTOR_STATUSES.VERIFIED]: [DOCTOR_STATUSES.SUSPENDED],
+  [DOCTOR_STATUSES.SUSPENDED]: [
+    DOCTOR_STATUSES.VERIFIED,
+    DOCTOR_STATUSES.REJECTED,
+  ],
+  [DOCTOR_STATUSES.REJECTED]: [],
+});
+
+const VERIFICATION_METHODS = Object.freeze([
+  'manual_registry_lookup',
+  'official_council_portal',
+  'institutional_confirmation',
+  'phone_callback',
+]);
+
+const CREDENTIAL_VERIFICATION_STATES = Object.freeze({
+  SELF_REPORTED: 'self_reported_unverified',
+  INDEPENDENTLY_VERIFIED: 'independently_verified',
+  REJECTED: 'rejected',
+});
+
+module.exports = {
+  ROLES,
+  DOCTOR_STATUSES,
+  CONSENT_STATUSES,
+  CONSENT_SCOPES,
+  MAX_CONSENT_DURATION_DAYS,
+  MAX_CONSENT_DURATION_MS,
+  MAX_ALLOWED_RECORD_IDS,
+  MEDICAL_RECORD_CATEGORIES,
+  AUDIT_EVENT_TYPES,
+  ADMIN_STATUSES,
+  COLLECTIONS,
+  ALLOWED_DOCTOR_TRANSITIONS,
+  VERIFICATION_METHODS,
+  CREDENTIAL_VERIFICATION_STATES,
+};

@@ -779,6 +779,36 @@ body {
   grid-column: 1 / -1;
 }
 
+.consent-fieldset {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid #d5e1e8;
+  border-radius: 8px;
+}
+
+.consent-fieldset legend {
+  padding: 0 6px;
+  color: #29485a;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.consent-checkbox {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-weight: 400;
+}
+
+.consent-checkbox input[type="checkbox"] {
+  width: auto;
+  min-width: auto;
+  margin: 0;
+}
+
 .records-heading {
   display: flex;
   align-items: flex-start;

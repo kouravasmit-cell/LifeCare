@@ -3,9 +3,21 @@ import { Link } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 
 export function NotFoundPage() {
-  const { currentUser, authLoading } = useAuth();
-  const target = !authLoading && currentUser ? '/dashboard' : '/login';
-  const label = !authLoading && currentUser ? 'Back to Dashboard' : 'Go to Log In';
+  const { currentUser, authLoading, userRole } = useAuth();
+  let target = '/login';
+  let label = 'Go to Log In';
+  if (!authLoading && currentUser) {
+    if (userRole === 'doctor') {
+      target = '/doctor';
+      label = 'Back to Doctor Portal';
+    } else if (userRole === 'admin') {
+      target = '/admin';
+      label = 'Back to Admin Console';
+    } else {
+      target = '/dashboard';
+      label = 'Back to Dashboard';
+    }
+  }
 
   return (
     <main className="register-page">

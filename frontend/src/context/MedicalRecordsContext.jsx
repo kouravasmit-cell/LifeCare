@@ -17,8 +17,12 @@ const SAVED_REFRESH_FAILED_MESSAGE =
   'Your record was saved, but we could not refresh the list right now. Click Retry to reload your records without submitting it again.';
 
 export function MedicalRecordsProvider({ children }) {
-  const { currentUser, authSessionVersion, subscribeToAuthSessionChange } =
-    useAuth();
+  const {
+    currentUser,
+    authSessionVersion,
+    userRole,
+    subscribeToAuthSessionChange,
+  } = useAuth();
 
   const [medicalRecordsState, setMedicalRecordsState] = useState({
     ownerUid: null,
@@ -125,12 +129,12 @@ export function MedicalRecordsProvider({ children }) {
       activeRecordsSessionVersionRef.current = targetSessionVersion;
     }
 
-    if (!currentUser || !targetUid) {
+    if (!currentUser || !targetUid || userRole !== 'patient') {
       if (
         isActive &&
         isOperationActive(effectMountGeneration) &&
-        activeRecordsUidRef.current === null &&
-        activeRecordsSessionVersionRef.current === targetSessionVersion
+        activeRecordsSessionVersionRef.current === targetSessionVersion &&
+        (activeRecordsUidRef.current === null || userRole !== 'patient')
       ) {
         setMedicalRecordsState({
           ownerUid: null,
@@ -224,7 +228,7 @@ export function MedicalRecordsProvider({ children }) {
     return () => {
       isActive = false;
     };
-  }, [currentUser, authSessionVersion, isOperationActive]);
+  }, [currentUser, authSessionVersion, userRole, isOperationActive]);
 
   const refreshRecords = useCallback(async () => {
     const targetUser = currentUser;

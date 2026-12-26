@@ -13,7 +13,7 @@ export function AuthLoadingScreen() {
 }
 
 export function ProtectedRoute({ children }) {
-  const { currentUser, authLoading, authSessionVersion } = useAuth();
+  const { currentUser, authLoading, authSessionVersion, userRole } = useAuth();
   const location = useLocation();
 
   if (authLoading) {
@@ -22,6 +22,14 @@ export function ProtectedRoute({ children }) {
 
   if (!currentUser) {
     return <Navigate to="/login" replace state={{ from: location }} />;
+  }
+
+  // Keep patient routes strictly separated from doctor/admin accounts (UI routing guard only).
+  if (userRole === 'doctor') {
+    return <Navigate to="/doctor" replace />;
+  }
+  if (userRole === 'admin') {
+    return <Navigate to="/admin" replace />;
   }
 
   return (

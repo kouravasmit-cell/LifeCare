@@ -13,10 +13,16 @@ function hasControlCharacters(value) {
   return false;
 }
 
-function getSafeRedirectPath(state) {
+function getRoleHome(role) {
+  if (role === 'doctor') return '/doctor';
+  if (role === 'admin') return '/admin';
+  return '/dashboard';
+}
+
+function getSafeRedirectPath(state, fallbackPath) {
   const from = state?.from;
   if (!from) {
-    return '/dashboard';
+    return fallbackPath;
   }
 
   let rawTarget;
@@ -27,7 +33,7 @@ function getSafeRedirectPath(state) {
     const hash = typeof from.hash === 'string' ? from.hash : '';
     rawTarget = `${from.pathname}${search}${hash}`;
   } else {
-    return '/dashboard';
+    return fallbackPath;
   }
 
   const trimmed = rawTarget.trim();
@@ -38,7 +44,7 @@ function getSafeRedirectPath(state) {
     trimmed.startsWith('//') ||
     trimmed.includes('\\')
   ) {
-    return '/dashboard';
+    return fallbackPath;
   }
 
   const currentOrigin = window.location.origin;
@@ -46,7 +52,7 @@ function getSafeRedirectPath(state) {
   try {
     resolved = new URL(trimmed, currentOrigin);
   } catch {
-    return '/dashboard';
+    return fallbackPath;
   }
 
   if (
@@ -55,29 +61,39 @@ function getSafeRedirectPath(state) {
     !resolved.pathname.startsWith('/') ||
     resolved.pathname.startsWith('//')
   ) {
-    return '/dashboard';
+    return fallbackPath;
   }
 
   const normalizedPathname = resolved.pathname.replace(/\/+$/, '') || '/';
-  if (normalizedPathname === '/login' || normalizedPathname === '/register') {
-    return '/dashboard';
+  if (
+    normalizedPathname === '/login' ||
+    normalizedPathname === '/register' ||
+    normalizedPathname === '/doctor/login' ||
+    normalizedPathname === '/doctor/register'
+  ) {
+    return fallbackPath;
   }
 
   return `${resolved.pathname}${resolved.search}${resolved.hash}`;
 }
 
 export function RootRedirect() {
-  const { currentUser, authLoading } = useAuth();
+  const { currentUser, authLoading, userRole } = useAuth();
 
   if (authLoading) {
     return <AuthLoadingScreen />;
   }
 
-  return <Navigate to={currentUser ? '/dashboard' : '/login'} replace />;
+  return (
+    <Navigate
+      to={currentUser ? getRoleHome(userRole) : '/login'}
+      replace
+    />
+  );
 }
 
-export function PublicRoute({ children }) {
-  const { currentUser, authLoading } = useAuth();
+export function PublicRoute({ children, portalRole = 'patient' }) {
+  const { currentUser, authLoading, userRole } = useAuth();
   const location = useLocation();
 
   if (authLoading) {
@@ -85,7 +101,13 @@ export function PublicRoute({ children }) {
   }
 
   if (currentUser) {
-    return <Navigate to={getSafeRedirectPath(location.state)} replace />;
+    const effectiveRole = userRole || 'patient';
+    const roleHome = getRoleHome(effectiveRole);
+    const target =
+      effectiveRole === portalRole
+        ? getSafeRedirectPath(location.state, roleHome)
+        : roleHome;
+    return <Navigate to={target} replace />;
   }
 
   return children;
