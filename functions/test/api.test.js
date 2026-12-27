@@ -102,26 +102,62 @@ function createFakeEnv(initialTimeMs = Date.parse('2026-12-26T12:00:00.000Z')) {
     };
   }
 
-  function makeQuery(collectionName, filters = [], limitVal = null) {
+  function makeQuery(
+    collectionName,
+    filters = [],
+    orderings = [],
+    limitVal = null,
+    cursorSnap = null,
+  ) {
     return {
       where(field, op, val) {
         return makeQuery(
           collectionName,
           [...filters, { field, op, val }],
+          orderings,
           limitVal,
+          cursorSnap,
         );
       },
+      orderBy(field, direction = 'asc') {
+        return makeQuery(
+          collectionName,
+          filters,
+          [...orderings, { field, direction }],
+          limitVal,
+          cursorSnap,
+        );
+      },
+      startAfter(snap) {
+        return makeQuery(collectionName, filters, orderings, limitVal, snap);
+      },
       limit(n) {
-        return makeQuery(collectionName, filters, n);
+        return makeQuery(collectionName, filters, orderings, n, cursorSnap);
       },
       async get() {
         const col = getCollection(collectionName);
         let entries = [...col.entries()].filter(([, data]) =>
           filters.every(({ field, op, val }) => {
             if (op === '==') return data[field] === val;
+            if (op === 'in') return Array.isArray(val) && val.includes(data[field]);
             return false;
           }),
         );
+        if (orderings.length > 0) {
+          entries.sort(([idA, a], [idB, b]) => {
+            for (const { field, direction } of orderings) {
+              const av = a[field]?.toMillis ? a[field].toMillis() : a[field] ?? 0;
+              const bv = b[field]?.toMillis ? b[field].toMillis() : b[field] ?? 0;
+              if (av < bv) return direction === 'desc' ? 1 : -1;
+              if (av > bv) return direction === 'desc' ? -1 : 1;
+            }
+            return idA.localeCompare(idB);
+          });
+        }
+        if (cursorSnap) {
+          const idx = entries.findIndex(([id]) => id === cursorSnap.id);
+          entries = idx >= 0 ? entries.slice(idx + 1) : [];
+        }
         if (limitVal !== null) {
           entries = entries.slice(0, limitVal);
         }
@@ -139,10 +175,13 @@ function createFakeEnv(initialTimeMs = Date.parse('2026-12-26T12:00:00.000Z')) {
           return makeDocRef(name, id);
         },
         where(field, op, val) {
-          return makeQuery(name, [{ field, op, val }], null);
+          return makeQuery(name, [{ field, op, val }], [], null);
+        },
+        orderBy(field, direction = 'asc') {
+          return makeQuery(name, [], [{ field, direction }], null);
         },
         limit(n) {
-          return makeQuery(name, [], n);
+          return makeQuery(name, [], [], n);
         },
       };
     },
@@ -150,6 +189,11 @@ function createFakeEnv(initialTimeMs = Date.parse('2026-12-26T12:00:00.000Z')) {
       const writes = [];
       const tx = {
         async get(ref) {
+          if (writes.length > 0) {
+            throw new Error(
+              'Firestore transactions require all reads to be executed before all writes.',
+            );
+          }
           return ref.get();
         },
         set(ref, data, options) {
@@ -171,6 +215,18 @@ function createFakeEnv(initialTimeMs = Date.parse('2026-12-26T12:00:00.000Z')) {
   };
 
   const auth = {
+    async getUser(uid) {
+      const match = [...users.values()].find((u) => u.uid === uid);
+      if (!match) {
+        throw new Error(`User not found: ${uid}`);
+      }
+      return {
+        uid: match.uid,
+        email: match.email,
+        disabled: match.disabled,
+        customClaims: { ...match.claims },
+      };
+    },
     async verifyIdToken(token, checkRevoked) {
       if (checkRevoked !== true) {
         throw new Error('Must verify revocation');
@@ -237,7 +293,10 @@ function createFakeEnv(initialTimeMs = Date.parse('2026-12-26T12:00:00.000Z')) {
 }
 
 async function startServer(env) {
-  const app = createApiApp(env);
+  const app = createApiApp({
+    ...env,
+    corsEnv: env.corsEnv || { FUNCTIONS_EMULATOR: 'true' },
+  });
   const server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
@@ -299,7 +358,7 @@ describe('LifeCare Phase 4 trusted backend API', () => {
     env.addToken('tok-admin', {
       uid: 'admin-1',
       email: 'admin@lifecare.test',
-      claims: { role: ROLES.ADMIN },
+      claims: { role: ROLES.ADMIN, adminGen: 1 },
     });
 
     env.seedDoc(COLLECTIONS.USERS, 'pat-a', {
@@ -315,6 +374,8 @@ describe('LifeCare Phase 4 trusted backend API', () => {
     env.seedDoc(COLLECTIONS.ADMINS, 'admin-1', {
       uid: 'admin-1',
       status: 'active',
+      generation: 1,
+      activeGeneration: 1,
       operationId: 'test-seed-admin',
     });
 
@@ -1216,8 +1277,9 @@ describe('LifeCare Phase 4 trusted backend API', () => {
     const gOk = makeHarness({ uid: 'adm-g-ok' });
     const okGrant = await runAdminBootstrap({ ...gOk, uid: 'adm-g-ok', confirmed: true, logger: quietLogger });
     assert.equal(okGrant.status, 'granted');
-    assert.deepEqual(gOk.authState.claims, { team: 'ops', role: 'admin' });
+    assert.deepEqual(gOk.authState.claims, { team: 'ops', role: 'admin', adminGen: 1 });
     assert.equal(gOk.getAdminDoc().status, 'active');
+    assert.equal(gOk.getAdminDoc().activeGeneration, 1);
     assert.equal(gOk.getAdminDoc().lock, null);
     assert.deepEqual(
       gOk.auditEvents.map((e) => e.eventType),
@@ -1542,12 +1604,13 @@ describe('LifeCare Phase 4 trusted backend API', () => {
     env.addToken('tok-old-admin', {
       uid: 'admin-revoked-no-token-revoke',
       email: 'oldadmin@lifecare.test',
-      claims: { role: ROLES.ADMIN, team: 'security' },
+      claims: { role: ROLES.ADMIN, adminGen: 1, team: 'security' },
     });
     env.seedDoc(COLLECTIONS.ADMINS, 'admin-revoked-no-token-revoke', {
       uid: 'admin-revoked-no-token-revoke',
       status: 'active',
       generation: 1,
+      activeGeneration: 1,
       lock: null,
     });
     assert.equal((await api.request('GET', '/admin/verification-requests', { token: 'tok-old-admin' })).status, 200);

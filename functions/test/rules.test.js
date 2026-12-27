@@ -9,12 +9,16 @@ const {
   initializeTestEnvironment,
 } = require('@firebase/rules-unit-testing');
 const {
+  collection,
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
 } = require('firebase/firestore');
 
 const PROJECT_ID =
@@ -333,6 +337,117 @@ describe('LifeCare Firestore Security Rules (Emulator)', () => {
         updateDoc(doc(db, 'admins', 'admin-1'), { status: 'active' }),
       );
       await assertFails(deleteDoc(doc(db, 'admins', 'admin-1')));
+    }
+  });
+
+  it('13. Enforces role-claim separation on users and medicalRecords writes (Phase 5E)', async () => {
+    const docDb = testEnv
+      .authenticatedContext('doc-new-uid', { role: 'doctor', doctorStatus: 'pending' })
+      .firestore();
+    const admDb = testEnv
+      .authenticatedContext('admin-new-uid', { role: 'admin' })
+      .firestore();
+
+    for (const [uid, db] of [
+      ['doc-new-uid', docDb],
+      ['admin-new-uid', admDb],
+    ]) {
+      await assertFails(
+        setDoc(doc(db, 'users', uid), {
+          patientId: `LC-${uid}`,
+          fullName: 'Role Bleed Attempt',
+        }),
+      );
+      await assertFails(
+        setDoc(doc(db, 'medicalRecords', `rec-${uid}`), {
+          patientUid: uid,
+          title: 'Illegal Record',
+          category: 'Laboratory Report',
+          doctorName: 'Dr. Self',
+          hospitalName: 'Clinic',
+          visitDate: '2026-12-27',
+          diagnosis: 'Notes',
+          submittedByUid: uid,
+          submittedByRole: 'patient',
+          verificationStatus: 'unverified',
+          createdAt: serverTimestamp(),
+        }),
+      );
+    }
+  });
+
+  it('14. Rejects unsupported category, invalid visitDate format, and whitespace-only title on medicalRecords create (Phase 5E)', async () => {
+    const patDb = testEnv.authenticatedContext('pat-a').firestore();
+    const base = {
+      patientUid: 'pat-a',
+      title: 'Valid Title',
+      category: 'Laboratory Report',
+      doctorName: 'Dr. Real',
+      hospitalName: 'Clinic',
+      visitDate: '2026-12-27',
+      diagnosis: 'Notes',
+      submittedByUid: 'pat-a',
+      submittedByRole: 'patient',
+      verificationStatus: 'unverified',
+      createdAt: serverTimestamp(),
+    };
+
+    await assertFails(
+      setDoc(doc(patDb, 'medicalRecords', 'rec-bad-cat'), {
+        ...base,
+        category: 'Unapproved Category',
+      }),
+    );
+    await assertFails(
+      setDoc(doc(patDb, 'medicalRecords', 'rec-bad-date'), {
+        ...base,
+        visitDate: '12-27-2026',
+      }),
+    );
+    await assertFails(
+      setDoc(doc(patDb, 'medicalRecords', 'rec-ws-title'), {
+        ...base,
+        title: '   \t  ',
+      }),
+    );
+    await assertSucceeds(
+      setDoc(doc(patDb, 'medicalRecords', 'rec-strict-ok'), base),
+    );
+  });
+
+  it('15. Collection queries do not leak unauthorized documents (Phase 5E)', async () => {
+    const patADb = testEnv.authenticatedContext('pat-a').firestore();
+    const docDb = testEnv
+      .authenticatedContext('doc-1', { role: 'doctor', doctorStatus: 'verified' })
+      .firestore();
+
+    // Unscoped list queries on protected collections fail closed.
+    await assertFails(getDocs(collection(patADb, 'medicalRecords')));
+    await assertFails(getDocs(collection(patADb, 'patientConsents')));
+    await assertFails(getDocs(collection(patADb, 'doctorDirectory')));
+    await assertFails(getDocs(collection(docDb, 'medicalRecords')));
+    await assertFails(getDocs(collection(docDb, 'patientConsents')));
+    await assertFails(getDocs(collection(docDb, 'auditLogs')));
+    await assertFails(getDocs(collection(docDb, 'admins')));
+
+    // Properly scoped patient queries succeed and return only their own documents.
+    const ownRecords = await assertSucceeds(
+      getDocs(query(collection(patADb, 'medicalRecords'), where('patientUid', '==', 'pat-a'))),
+    );
+    if (ownRecords.size !== 1 || ownRecords.docs[0].id !== 'rec-a1') {
+      throw new Error('Expected exactly pat-a medical record');
+    }
+
+    const otherRecords = getDocs(
+      query(collection(patADb, 'medicalRecords'), where('patientUid', '==', 'pat-b')),
+    );
+    await assertFails(otherRecords);
+
+    const verifiedDir = await assertSucceeds(
+      getDocs(query(collection(patADb, 'doctorDirectory'), where('status', '==', 'verified'))),
+    );
+    if (verifiedDir.size !== 1 || verifiedDir.docs[0].id !== 'doc-verified') {
+      throw new Error('Expected only verified doctor directory entry');
     }
   });
 });

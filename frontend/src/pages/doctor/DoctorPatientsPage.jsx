@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { useAuth } from '../../hooks/useAuth';
@@ -7,23 +7,50 @@ import { listAuthorizedPatients } from '../../services/doctorService';
 export function DoctorPatientsPage() {
   const { currentUser, doctorStatus } = useAuth();
   const [patients, setPatients] = useState([]);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
+  const versionRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      versionRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
+    const version = ++versionRef.current;
     async function load() {
       if (doctorStatus !== 'verified') {
         setLoading(false);
+        setPatients([]);
+        setNextCursor(null);
+        setHasMore(false);
         return;
       }
       try {
+        setLoading(true);
+        setError('');
         const res = await listAuthorizedPatients(currentUser);
-        if (active) setPatients(res.patients || []);
+        if (active && isMountedRef.current && versionRef.current === version) {
+          setPatients(res.patients || []);
+          setNextCursor(res.nextCursor || null);
+          setHasMore(Boolean(res.hasMore && res.nextCursor));
+        }
       } catch (err) {
-        if (active) setError(err.message);
+        if (active && isMountedRef.current && versionRef.current === version) {
+          setError(err.message);
+        }
       } finally {
-        if (active) setLoading(false);
+        if (active && isMountedRef.current && versionRef.current === version) {
+          setLoading(false);
+        }
       }
     }
     load();
@@ -31,6 +58,31 @@ export function DoctorPatientsPage() {
       active = false;
     };
   }, [currentUser, doctorStatus]);
+
+  async function handleLoadMore() {
+    if (!hasMore || !nextCursor || loadingMore) return;
+    const version = ++versionRef.current;
+    try {
+      setLoadingMore(true);
+      setError('');
+      const res = await listAuthorizedPatients(currentUser, {
+        cursor: nextCursor,
+      });
+      if (isMountedRef.current && versionRef.current === version) {
+        setPatients((prev) => [...prev, ...(res.patients || [])]);
+        setNextCursor(res.nextCursor || null);
+        setHasMore(Boolean(res.hasMore && res.nextCursor));
+      }
+    } catch (err) {
+      if (isMountedRef.current && versionRef.current === version) {
+        setError(err.message);
+      }
+    } finally {
+      if (isMountedRef.current && versionRef.current === version) {
+        setLoadingMore(false);
+      }
+    }
+  }
 
   if (doctorStatus !== 'verified') {
     return (
@@ -90,6 +142,18 @@ export function DoctorPatientsPage() {
           ))
         )}
       </div>
+      {hasMore && nextCursor && (
+        <div className="profile-actions">
+          <button
+            className="records-retry-button"
+            type="button"
+            disabled={loadingMore}
+            onClick={handleLoadMore}
+          >
+            {loadingMore ? 'Loading more...' : 'Load More'}
+          </button>
+        </div>
+      )}
     </section>
   );
 }

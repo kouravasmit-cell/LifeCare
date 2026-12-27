@@ -53,6 +53,16 @@ function sanitizeDirectoryEntry(doc) {
   };
 }
 
+async function setDoctorClaimsPreservingUnrelated(auth, uid, doctorStatus) {
+  const authUser = await auth.getUser(uid);
+  const existingClaims = { ...(authUser?.customClaims || {}) };
+  await auth.setCustomUserClaims(uid, {
+    ...existingClaims,
+    role: ROLES.DOCTOR,
+    doctorStatus,
+  });
+}
+
 async function registerDoctor({ auth, db, FieldValue }, user, body, correlationId) {
   const input = validateDoctorRegistrationInput(body);
   const doctorUid = user.uid;
@@ -71,11 +81,21 @@ async function registerDoctor({ auth, db, FieldValue }, user, body, correlationI
   await db.runTransaction(async (tx) => {
     const patientRef = db.collection(COLLECTIONS.USERS).doc(doctorUid);
     const doctorRef = db.collection(COLLECTIONS.DOCTORS).doc(doctorUid);
+    const adminRef = db.collection(COLLECTIONS.ADMINS).doc(doctorUid);
 
-    const [patientSnap, doctorSnap] = await Promise.all([
+    const [patientSnap, doctorSnap, adminSnap] = await Promise.all([
       tx.get(patientRef),
       tx.get(doctorRef),
+      tx.get(adminRef),
     ]);
+
+    if (adminSnap.exists) {
+      throw new HttpError(
+        409,
+        'role_conflict',
+        'Administrator accounts cannot register as doctors.',
+      );
+    }
 
     if (patientSnap.exists) {
       throw new HttpError(
@@ -166,10 +186,11 @@ async function registerDoctor({ auth, db, FieldValue }, user, body, correlationI
   });
 
   // Always start in pending status — never verified via registration.
-  await auth.setCustomUserClaims(doctorUid, {
-    role: ROLES.DOCTOR,
-    doctorStatus: DOCTOR_STATUSES.PENDING,
-  });
+  await setDoctorClaimsPreservingUnrelated(
+    auth,
+    doctorUid,
+    DOCTOR_STATUSES.PENDING,
+  );
 
   const saved = await db.collection(COLLECTIONS.DOCTORS).doc(doctorUid).get();
   return {
@@ -337,14 +358,17 @@ async function resubmitDoctorVerification(
     });
   });
 
-  await auth.setCustomUserClaims(user.uid, {
-    role: ROLES.DOCTOR,
-    doctorStatus: DOCTOR_STATUSES.PENDING,
-  });
+  const latestSnap = await db.collection(COLLECTIONS.DOCTORS).doc(user.uid).get();
+  if (latestSnap.exists && latestSnap.data().status === DOCTOR_STATUSES.PENDING) {
+    await setDoctorClaimsPreservingUnrelated(
+      auth,
+      user.uid,
+      DOCTOR_STATUSES.PENDING,
+    );
+  }
 
-  const saved = await db.collection(COLLECTIONS.DOCTORS).doc(user.uid).get();
   return {
-    doctor: sanitizeDoctorProfile(saved.data()),
+    doctor: sanitizeDoctorProfile(latestSnap.data()),
     requestId,
   };
 }

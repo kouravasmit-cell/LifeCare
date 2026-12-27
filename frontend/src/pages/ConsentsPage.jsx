@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { useAuth } from '../hooks/useAuth';
@@ -13,8 +13,19 @@ export function ConsentsPage() {
   const [revokingId, setRevokingId] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const loadVersionRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      loadVersionRef.current += 1;
+    };
+  }, []);
 
   const loadAll = useCallback(async () => {
+    const version = ++loadVersionRef.current;
     try {
       setLoading(true);
       setError('');
@@ -22,17 +33,24 @@ export function ConsentsPage() {
         listPatientConsents(currentUser),
         listMyAuditLogs(currentUser, 30),
       ]);
-      setConsents(consentRes.consents || []);
-      setAuditLogs(auditRes.logs || []);
+      if (isMountedRef.current && loadVersionRef.current === version) {
+        setConsents(consentRes.consents || []);
+        setAuditLogs(auditRes.logs || []);
+      }
     } catch (err) {
-      setError(err.message);
+      if (isMountedRef.current && loadVersionRef.current === version) {
+        setError(err.message);
+      }
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && loadVersionRef.current === version) {
+        setLoading(false);
+      }
     }
   }, [currentUser]);
 
   useEffect(() => {
     let active = true;
+    const version = ++loadVersionRef.current;
     async function fetchInitial() {
       try {
         setError('');
@@ -40,13 +58,31 @@ export function ConsentsPage() {
           listPatientConsents(currentUser),
           listMyAuditLogs(currentUser, 30),
         ]);
-        if (!active) return;
+        if (
+          !active ||
+          !isMountedRef.current ||
+          loadVersionRef.current !== version
+        ) {
+          return;
+        }
         setConsents(consentRes.consents || []);
         setAuditLogs(auditRes.logs || []);
       } catch (err) {
-        if (active) setError(err.message);
+        if (
+          active &&
+          isMountedRef.current &&
+          loadVersionRef.current === version
+        ) {
+          setError(err.message);
+        }
       } finally {
-        if (active) setLoading(false);
+        if (
+          active &&
+          isMountedRef.current &&
+          loadVersionRef.current === version
+        ) {
+          setLoading(false);
+        }
       }
     }
     fetchInitial();

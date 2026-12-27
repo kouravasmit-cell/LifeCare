@@ -7,6 +7,9 @@ import { getAuthorizedPatientRecords } from '../../services/doctorService';
 const INITIAL_STATE = {
   scopeKey: '',
   data: null,
+  nextCursor: null,
+  hasMore: false,
+  loadingMore: false,
   error: '',
   status: 'loading',
 };
@@ -45,6 +48,9 @@ export function DoctorMedicalRecordsPage() {
       setRecordState({
         scopeKey,
         data: null,
+        nextCursor: null,
+        hasMore: false,
+        loadingMore: false,
         error: '',
         status: 'loading',
       });
@@ -63,6 +69,9 @@ export function DoctorMedicalRecordsPage() {
           setRecordState({
             scopeKey,
             data: res,
+            nextCursor: res.nextCursor || null,
+            hasMore: Boolean(res.hasMore && res.nextCursor),
+            loadingMore: false,
             error: '',
             status: 'loaded',
           });
@@ -76,6 +85,9 @@ export function DoctorMedicalRecordsPage() {
           setRecordState({
             scopeKey,
             data: null,
+            nextCursor: null,
+            hasMore: false,
+            loadingMore: false,
             error:
               err?.message ||
               'Unable to load authorized medical records. Please try again.',
@@ -90,6 +102,65 @@ export function DoctorMedicalRecordsPage() {
       active = false;
     };
   }, [currentUser, patientUid, consentId, scopeKey]);
+
+  async function handleLoadMore() {
+    if (
+      !currentUser ||
+      !patientUid ||
+      !consentId ||
+      recordState.scopeKey !== scopeKey ||
+      !recordState.hasMore ||
+      !recordState.nextCursor ||
+      recordState.loadingMore
+    ) {
+      return;
+    }
+    const requestVersion = ++requestVersionRef.current;
+    const targetScopeKey = scopeKey;
+    setRecordState((prev) =>
+      prev.scopeKey === targetScopeKey ? { ...prev, loadingMore: true, error: '' } : prev,
+    );
+    try {
+      const res = await getAuthorizedPatientRecords(
+        currentUser,
+        patientUid,
+        consentId,
+        { cursor: recordState.nextCursor },
+      );
+      if (isMountedRef.current && requestVersionRef.current === requestVersion) {
+        setRecordState((prev) =>
+          prev.scopeKey === targetScopeKey
+            ? {
+                scopeKey: targetScopeKey,
+                data: {
+                  ...res,
+                  records: [...(prev.data?.records || []), ...(res.records || [])],
+                },
+                nextCursor: res.nextCursor || null,
+                hasMore: Boolean(res.hasMore && res.nextCursor),
+                loadingMore: false,
+                error: '',
+                status: 'loaded',
+              }
+            : prev,
+        );
+      }
+    } catch (err) {
+      if (isMountedRef.current && requestVersionRef.current === requestVersion) {
+        setRecordState((prev) =>
+          prev.scopeKey === targetScopeKey
+            ? {
+                ...prev,
+                loadingMore: false,
+                error:
+                  err?.message ||
+                  'Unable to load additional medical records. Please try again.',
+              }
+            : prev,
+        );
+      }
+    }
+  }
 
   // Render-time scope guard: never display data from a previous patient or consent,
   // even for a single render before effects run or after a new request fails.
@@ -107,6 +178,9 @@ export function DoctorMedicalRecordsPage() {
       patientUid &&
       consentId &&
       (!isCurrentScope || recordState.status === 'loading'),
+  );
+  const canLoadMore = Boolean(
+    isCurrentScope && recordState.hasMore && recordState.nextCursor,
   );
 
   return (
@@ -155,6 +229,18 @@ export function DoctorMedicalRecordsPage() {
           ))
         )}
       </div>
+      {canLoadMore && (
+        <div className="profile-actions">
+          <button
+            className="records-retry-button"
+            type="button"
+            disabled={recordState.loadingMore}
+            onClick={handleLoadMore}
+          >
+            {recordState.loadingMore ? 'Loading more...' : 'Load More'}
+          </button>
+        </div>
+      )}
     </section>
   );
 }

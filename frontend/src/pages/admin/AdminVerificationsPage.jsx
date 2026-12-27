@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useAuth } from '../../hooks/useAuth';
 import {
@@ -17,6 +17,9 @@ export function AdminVerificationsPage() {
   const { currentUser } = useAuth();
   const [statusFilter, setStatusFilter] = useState('pending');
   const [doctors, setDoctors] = useState([]);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [reasonByUid, setReasonByUid] = useState({});
   const [methodByUid, setMethodByUid] = useState({});
   const [evidenceByUid, setEvidenceByUid] = useState({});
@@ -24,31 +27,85 @@ export function AdminVerificationsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const loadVersionRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      loadVersionRef.current += 1;
+    };
+  }, []);
 
   const loadDoctors = useCallback(async () => {
+    const version = ++loadVersionRef.current;
     try {
       setLoading(true);
+      setLoadingMore(false);
       setError('');
+      setNextCursor(null);
+      setHasMore(false);
       const res = await listVerificationRequests(currentUser, statusFilter);
-      setDoctors(res.doctors || []);
+      if (isMountedRef.current && loadVersionRef.current === version) {
+        setDoctors(res.doctors || []);
+        setNextCursor(res.nextCursor || null);
+        setHasMore(Boolean(res.hasMore && res.nextCursor));
+      }
     } catch (err) {
-      setError(err.message);
+      if (isMountedRef.current && loadVersionRef.current === version) {
+        setDoctors([]);
+        setNextCursor(null);
+        setHasMore(false);
+        setError(err.message);
+      }
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && loadVersionRef.current === version) {
+        setLoading(false);
+      }
     }
   }, [currentUser, statusFilter]);
 
   useEffect(() => {
     let active = true;
+    const version = ++loadVersionRef.current;
     async function fetchDoctors() {
       try {
+        setLoading(true);
+        setLoadingMore(false);
         setError('');
+        setDoctors([]);
+        setNextCursor(null);
+        setHasMore(false);
         const res = await listVerificationRequests(currentUser, statusFilter);
-        if (active) setDoctors(res.doctors || []);
+        if (
+          active &&
+          isMountedRef.current &&
+          loadVersionRef.current === version
+        ) {
+          setDoctors(res.doctors || []);
+          setNextCursor(res.nextCursor || null);
+          setHasMore(Boolean(res.hasMore && res.nextCursor));
+        }
       } catch (err) {
-        if (active) setError(err.message);
+        if (
+          active &&
+          isMountedRef.current &&
+          loadVersionRef.current === version
+        ) {
+          setDoctors([]);
+          setNextCursor(null);
+          setHasMore(false);
+          setError(err.message);
+        }
       } finally {
-        if (active) setLoading(false);
+        if (
+          active &&
+          isMountedRef.current &&
+          loadVersionRef.current === version
+        ) {
+          setLoading(false);
+        }
       }
     }
     fetchDoctors();
@@ -56,6 +113,31 @@ export function AdminVerificationsPage() {
       active = false;
     };
   }, [currentUser, statusFilter]);
+
+  async function handleLoadMore() {
+    if (!hasMore || !nextCursor || loadingMore) return;
+    const version = ++loadVersionRef.current;
+    try {
+      setLoadingMore(true);
+      setError('');
+      const res = await listVerificationRequests(currentUser, statusFilter, {
+        cursor: nextCursor,
+      });
+      if (isMountedRef.current && loadVersionRef.current === version) {
+        setDoctors((prev) => [...prev, ...(res.doctors || [])]);
+        setNextCursor(res.nextCursor || null);
+        setHasMore(Boolean(res.hasMore && res.nextCursor));
+      }
+    } catch (err) {
+      if (isMountedRef.current && loadVersionRef.current === version) {
+        setError(err.message);
+      }
+    } finally {
+      if (isMountedRef.current && loadVersionRef.current === version) {
+        setLoadingMore(false);
+      }
+    }
+  }
 
   async function handleDecision(doctorUid, decision) {
     setError('');
@@ -267,6 +349,18 @@ export function AdminVerificationsPage() {
           ))
         )}
       </div>
+      {hasMore && nextCursor && (
+        <div className="profile-actions">
+          <button
+            className="records-retry-button"
+            type="button"
+            disabled={loadingMore}
+            onClick={handleLoadMore}
+          >
+            {loadingMore ? 'Loading more...' : 'Load More'}
+          </button>
+        </div>
+      )}
     </section>
   );
 }

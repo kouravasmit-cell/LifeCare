@@ -1,6 +1,7 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const { isLocalDevEnvironment } = require('../lib/cors');
 const { HttpError } = require('../lib/errors');
 const { ADMIN_STATUSES, COLLECTIONS, ROLES } = require('../lib/constants');
 
@@ -54,6 +55,7 @@ function createAuthMiddleware(auth) {
       req.user = {
         uid: decoded.uid,
         email: decoded.email || '',
+        emailVerified: decoded.email_verified === true,
         role,
         claims: decoded,
       };
@@ -103,17 +105,25 @@ function createRequireActiveAdmin(db) {
       }
 
       // Fail-closed server-side authorization gate independent of old token claims.
-      // Even if Firebase refresh-token revocation fails during admin removal, an old
-      // ID token carrying role="admin" is denied immediately when admins/{uid}.status
-      // is not "active".
+      // Requires BOTH admins/{uid}.status === "active" AND matching fencing-token
+      // generation (decoded.adminGen === admins/{uid}.activeGeneration).
+      // Even if a stale grant RPC lands an old role="admin" claim in Firebase Auth
+      // after a revoke (or even after a later re-grant), mismatched or missing
+      // adminGen is denied immediately with HTTP 403.
       const adminSnap = await db
         .collection(COLLECTIONS.ADMINS)
         .doc(req.user.uid)
         .get();
+      const adminData = adminSnap.exists ? adminSnap.data() : null;
+      const activeGeneration = adminData?.activeGeneration;
+      const tokenAdminGen = req.user.claims?.adminGen;
 
       if (
         !adminSnap.exists ||
-        adminSnap.data()?.status !== ADMIN_STATUSES.ACTIVE
+        adminData?.status !== ADMIN_STATUSES.ACTIVE ||
+        !Number.isInteger(activeGeneration) ||
+        activeGeneration < 1 ||
+        tokenAdminGen !== activeGeneration
       ) {
         return next(
           new HttpError(
@@ -137,9 +147,42 @@ function createRequireActiveAdmin(db) {
   };
 }
 
+function isEmailVerificationRequired(env = process.env) {
+  if (env.REQUIRE_EMAIL_VERIFICATION === 'true') {
+    return true;
+  }
+  if (env.REQUIRE_EMAIL_VERIFICATION === 'false') {
+    return false;
+  }
+  // Fail closed in production by default; stay non-blocking only in local
+  // emulator/dev/test runs unless explicitly enabled.
+  return !isLocalDevEnvironment(env);
+}
+
+function createRequireEmailVerified(env = process.env) {
+  const required = isEmailVerificationRequired(env);
+  return function requireEmailVerified(req, _res, next) {
+    if (!required) {
+      return next();
+    }
+    if (!req.user || req.user.emailVerified !== true) {
+      return next(
+        new HttpError(
+          403,
+          'email_not_verified',
+          'Please verify your email address and sign in again to continue.',
+        ),
+      );
+    }
+    return next();
+  };
+}
+
 module.exports = {
   attachCorrelationId,
   createAuthMiddleware,
   createRequireActiveAdmin,
+  createRequireEmailVerified,
+  isEmailVerificationRequired,
   requireRole,
 };

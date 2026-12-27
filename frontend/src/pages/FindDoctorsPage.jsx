@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { useAuth } from '../hooks/useAuth';
@@ -13,7 +13,9 @@ function getDefaultExpiryDate() {
 }
 
 function getMaxExpiryDate() {
-  const date = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+  // Use 364 days so appending T23:59:59.999Z stays strictly within the 365-day
+  // server-side limit regardless of the current UTC time of day.
+  const date = new Date(Date.now() + 364 * 24 * 60 * 60 * 1000);
   return date.toISOString().slice(0, 10);
 }
 
@@ -34,18 +36,48 @@ export function FindDoctorsPage() {
   const [granting, setGranting] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const searchVersionRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      searchVersionRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
+    const requestVersion = ++searchVersionRef.current;
     async function load() {
       try {
         setError('');
         const res = await listVerifiedDoctors(currentUser, '');
-        if (active) setDoctors(res.doctors || []);
+        if (
+          active &&
+          isMountedRef.current &&
+          searchVersionRef.current === requestVersion
+        ) {
+          setDoctors(res.doctors || []);
+        }
       } catch (err) {
-        if (active) setError(err.message);
+        if (
+          active &&
+          isMountedRef.current &&
+          searchVersionRef.current === requestVersion
+        ) {
+          setDoctors([]);
+          setError(err.message);
+        }
       } finally {
-        if (active) setLoading(false);
+        if (
+          active &&
+          isMountedRef.current &&
+          searchVersionRef.current === requestVersion
+        ) {
+          setLoading(false);
+        }
       }
     }
     load();
@@ -56,15 +88,23 @@ export function FindDoctorsPage() {
 
   async function handleSearch(event) {
     event.preventDefault();
+    const requestVersion = ++searchVersionRef.current;
     setError('');
     try {
       setLoading(true);
       const res = await listVerifiedDoctors(currentUser, search);
-      setDoctors(res.doctors || []);
+      if (isMountedRef.current && searchVersionRef.current === requestVersion) {
+        setDoctors(res.doctors || []);
+      }
     } catch (err) {
-      setError(err.message);
+      if (isMountedRef.current && searchVersionRef.current === requestVersion) {
+        setDoctors([]);
+        setError(err.message);
+      }
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && searchVersionRef.current === requestVersion) {
+        setLoading(false);
+      }
     }
   }
 

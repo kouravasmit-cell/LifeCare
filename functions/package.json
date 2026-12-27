@@ -7,7 +7,7 @@
     "node": "22"
   },
   "scripts": {
-    "test": "node --test test/api.test.js",
+    "test": "node --test test/api.test.js test/phase5.test.js",
     "test:rules": "node --test test/rules.test.js",
     "lint": "node ../frontend/node_modules/eslint/bin/eslint.js --config eslint.config.js index.js src scripts test",
     "seed:emulator": "node scripts/seedEmulator.js",

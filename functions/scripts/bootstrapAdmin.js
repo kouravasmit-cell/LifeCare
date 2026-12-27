@@ -56,10 +56,16 @@ class AdminOperationError extends Error {
 }
 
 function parseArgs(argv) {
-  const uidIndex = argv.indexOf('--uid');
-  const uid = uidIndex >= 0 ? argv[uidIndex + 1] : '';
-  const opIndex = argv.indexOf('--expected-operation-id');
-  const expectedOperationId = opIndex >= 0 ? argv[opIndex + 1] : '';
+  function readFlagValue(flag) {
+    const index = argv.indexOf(flag);
+    if (index < 0) return '';
+    const value = argv[index + 1];
+    if (!value || value.startsWith('--')) return '';
+    return value;
+  }
+
+  const uid = readFlagValue('--uid');
+  const expectedOperationId = readFlagValue('--expected-operation-id');
   const confirmed = argv.includes('--confirm-admin-bootstrap');
   const revoke = argv.includes('--revoke');
   const releaseLock = argv.includes('--release-lock');
@@ -121,12 +127,17 @@ async function acquireAdminLock({
   operation,
   targetStatus,
   checkIdempotency,
+  preconditionCheck,
 }) {
   const adminRef = db.collection(COLLECTIONS.ADMINS).doc(uid);
 
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(adminRef);
     const current = snap.exists ? snap.data() : null;
+
+    if (preconditionCheck) {
+      await preconditionCheck(tx);
+    }
 
     if (current?.lock) {
       throw new AdminOperationError(
@@ -150,24 +161,25 @@ async function acquireAdminLock({
     const previousGen = Number.isInteger(current?.generation) ? current.generation : 0;
     const generation = previousGen + 1;
 
-    tx.set(
-      adminRef,
-      {
-        uid,
-        status: targetStatus,
+    const lockPayload = {
+      uid,
+      status: targetStatus,
+      operationId,
+      generation,
+      lock: {
         operationId,
-        generation,
-        lock: {
-          operationId,
-          operation,
-          acquiredAt: fv.serverTimestamp(),
-        },
-        failureStage: null,
-        reconciliationRequired: false,
-        updatedAt: fv.serverTimestamp(),
+        operation,
+        acquiredAt: fv.serverTimestamp(),
       },
-      { merge: true },
-    );
+      failureStage: null,
+      reconciliationRequired: false,
+      updatedAt: fv.serverTimestamp(),
+    };
+    if (targetStatus === ADMIN_STATUSES.PENDING_REVOCATION) {
+      lockPayload.activeGeneration = null;
+    }
+
+    tx.set(adminRef, lockPayload, { merge: true });
 
     return { skipped: false, currentDoc: current, generation };
   });
@@ -227,7 +239,10 @@ async function transitionAdminStatusWithLock({
       payload.lock = null;
     }
     if (nextStatus === ADMIN_STATUSES.ACTIVE) {
+      payload.activeGeneration = generation;
       payload.activatedAt = fv.serverTimestamp();
+    } else {
+      payload.activeGeneration = null;
     }
     if (nextStatus === ADMIN_STATUSES.REVOKED) {
       payload.revokedAt = fv.serverTimestamp();
@@ -322,6 +337,7 @@ async function recoverAdminLock({
       {
         lock: null,
         status: nextStatus,
+        activeGeneration: null,
         reconciliationRequired,
         updatedAt: fv.serverTimestamp(),
       },
@@ -432,7 +448,13 @@ async function attemptGrantRollback({
       generation,
       expectedStatus: ADMIN_STATUSES.FAILED,
     });
-    await auth.setCustomUserClaims(uid, { ...previousClaims });
+    // Never leave role="admin" or adminGen fencing token on a rolled-back "revoked" account.
+    const rollbackClaims = { ...previousClaims };
+    if (rollbackClaims.role === ROLES.ADMIN) {
+      delete rollbackClaims.role;
+    }
+    delete rollbackClaims.adminGen;
+    await auth.setCustomUserClaims(uid, rollbackClaims);
     claimsRestored = true;
   } catch (error) {
     if (error instanceof AdminOperationError && error.code === 'STALE_OPERATION') {
@@ -586,9 +608,6 @@ async function runAdminBootstrap({
   const operationId = randomUUID();
 
   if (revoke) {
-    const nextClaims = { ...previousClaims };
-    delete nextClaims.role;
-
     // Step 1 (FAIL-CLOSED): Transactionally acquire per-UID lock and set
     // admins/{uid}.status = "pending_revocation" BEFORE modifying Auth.
     let lockResult;
@@ -610,15 +629,31 @@ async function runAdminBootstrap({
         throw error;
       }
 
-      // Initial Firestore status/lock write failed! Attempt independent Auth-side
-      // safeguards (preserving unrelated claims) and record every outcome explicitly.
+      // Initial Firestore status/lock write failed! Re-read fresh Auth claims
+      // before attempting independent Auth-side safeguards (preserving unrelated
+      // claims) and record every outcome explicitly.
       const failedStages = ['initial_status_write'];
       const errors = [`initial_status_write:${error.message}`];
 
-      let claimRemoved = previousClaims.role !== ROLES.ADMIN;
+      let latestClaims = previousClaims;
+      let latestDisabled = user.disabled === true;
+      try {
+        const freshUser = await auth.getUser(user.uid);
+        latestClaims = { ...(freshUser.customClaims || {}) };
+        latestDisabled = freshUser.disabled === true;
+      } catch {
+        // Keep initial snapshot claims if live lookup also fails during outage.
+      }
+      const freshNextClaims = { ...latestClaims };
+      delete freshNextClaims.role;
+      delete freshNextClaims.adminGen;
+
+      let claimRemoved =
+        latestClaims.role !== ROLES.ADMIN &&
+        latestClaims.adminGen === undefined;
       if (!claimRemoved) {
         try {
-          await auth.setCustomUserClaims(user.uid, nextClaims);
+          await auth.setCustomUserClaims(user.uid, freshNextClaims);
           claimRemoved = true;
         } catch (claimError) {
           failedStages.push('remove_custom_claims');
@@ -639,7 +674,7 @@ async function runAdminBootstrap({
       // disable the account as a last-resort session gate. The auth middleware
       // verifies revocation/disabled state on every request. This is an
       // emergency action because it also temporarily blocks patient access.
-      let accountDisabled = user.disabled === true;
+      let accountDisabled = latestDisabled;
       if ((!claimRemoved || !tokensRevoked) && !accountDisabled) {
         try {
           await auth.updateUser(user.uid, { disabled: true });
@@ -748,17 +783,26 @@ async function runAdminBootstrap({
       );
     }
 
-    // Step 3: Verify lock ownership and remove only the role claim.
-    if (previousClaims.role === ROLES.ADMIN) {
-      await assertOperationOwnership({
-        db,
-        uid: user.uid,
-        operationId,
-        generation,
-        expectedStatus: ADMIN_STATUSES.PENDING_REVOCATION,
-      });
+    // Step 3: Verify lock ownership, re-read LIVE Auth claims (preventing stale
+    // pre-lock reads from skipping admin claim removal), and remove only role="admin".
+    await assertOperationOwnership({
+      db,
+      uid: user.uid,
+      operationId,
+      generation,
+      expectedStatus: ADMIN_STATUSES.PENDING_REVOCATION,
+    });
+    const liveRevokeUser = await auth.getUser(user.uid);
+    const liveRevokeClaims = { ...(liveRevokeUser.customClaims || {}) };
+    if (
+      liveRevokeClaims.role === ROLES.ADMIN ||
+      liveRevokeClaims.adminGen !== undefined
+    ) {
+      const strippedClaims = { ...liveRevokeClaims };
+      delete strippedClaims.role;
+      delete strippedClaims.adminGen;
       try {
-        await auth.setCustomUserClaims(user.uid, nextClaims);
+        await auth.setCustomUserClaims(user.uid, strippedClaims);
       } catch (error) {
         await tryWriteAudit(db, fv, {
           eventType: AUDIT_EVENT_TYPES.ADMIN_REVOKE_FAILED,
@@ -895,6 +939,19 @@ async function runAdminBootstrap({
   }
 
   // ---- GRANT PATH ----
+  if (user.emailVerified !== true) {
+    logger.log(
+      `WARNING: Target UID ${user.uid} does not have a verified email address. Production /admin/* endpoints require email_verified=true.`,
+    );
+  }
+  if (previousClaims.role === ROLES.DOCTOR) {
+    throw new AdminOperationError(
+      'ROLE_CONFLICT',
+      `Cannot grant administrator role to UID ${user.uid}: account is already a doctor.`,
+      { uid: user.uid },
+    );
+  }
+
   // Step 1 (FAIL-CLOSED): Transactionally acquire per-UID lock and set pending_activation.
   const lockResult = await acquireAdminLock({
     db,
@@ -903,8 +960,21 @@ async function runAdminBootstrap({
     operationId,
     operation: 'ADMIN_BOOTSTRAP',
     targetStatus: ADMIN_STATUSES.PENDING_ACTIVATION,
+    preconditionCheck: async (tx) => {
+      const doctorSnap = await tx.get(db.collection(COLLECTIONS.DOCTORS).doc(user.uid));
+      if (doctorSnap.exists) {
+        throw new AdminOperationError(
+          'ROLE_CONFLICT',
+          `Cannot grant administrator role to UID ${user.uid}: a doctor profile exists for this account.`,
+          { uid: user.uid },
+        );
+      }
+    },
     checkIdempotency: (doc) =>
-      previousClaims.role === ROLES.ADMIN && doc?.status === ADMIN_STATUSES.ACTIVE,
+      previousClaims.role === ROLES.ADMIN &&
+      doc?.status === ADMIN_STATUSES.ACTIVE &&
+      Number.isInteger(doc?.activeGeneration) &&
+      previousClaims.adminGen === doc.activeGeneration,
   });
 
   if (lockResult.skipped) {
@@ -961,7 +1031,8 @@ async function runAdminBootstrap({
     );
   }
 
-  // Step 3: Verify lock ownership and grant role="admin" preserving unrelated claims.
+  // Step 3: Verify lock ownership, re-read LIVE Auth claims to avoid overwriting
+  // unrelated claims added before lock acquisition, and grant role="admin".
   await assertOperationOwnership({
     db,
     uid: user.uid,
@@ -969,10 +1040,32 @@ async function runAdminBootstrap({
     generation,
     expectedStatus: ADMIN_STATUSES.PENDING_ACTIVATION,
   });
+  const liveGrantUser = await auth.getUser(user.uid);
+  const rollbackBaselineClaims = { ...(liveGrantUser.customClaims || {}) };
+  if (rollbackBaselineClaims.role === ROLES.DOCTOR) {
+    await tryTransitionStatusWithLock({
+      db,
+      fv,
+      uid: user.uid,
+      operationId,
+      generation,
+      expectedStatus: ADMIN_STATUSES.PENDING_ACTIVATION,
+      nextStatus: ADMIN_STATUSES.FAILED,
+      releaseLock: false,
+      failureStage: 'role_conflict',
+      reconciliationRequired: true,
+    });
+    throw new AdminOperationError(
+      'ROLE_CONFLICT',
+      `Cannot grant administrator role to UID ${user.uid}: account gained doctor role before claim update.`,
+      { uid: user.uid, operationId },
+    );
+  }
   try {
     await auth.setCustomUserClaims(user.uid, {
-      ...previousClaims,
+      ...rollbackBaselineClaims,
       role: ROLES.ADMIN,
+      adminGen: generation,
     });
   } catch (error) {
     await tryTransitionStatusWithLock({
@@ -1008,6 +1101,17 @@ async function runAdminBootstrap({
     );
   }
 
+  // Post-RPC fencing check: if ownership was lost during the Auth RPC itself,
+  // abort immediately with STALE_OPERATION before revoking tokens or auditing
+  // completion. The stale adminGen fencing token cannot authorize /admin/*.
+  await assertOperationOwnership({
+    db,
+    uid: user.uid,
+    operationId,
+    generation,
+    expectedStatus: ADMIN_STATUSES.PENDING_ACTIVATION,
+  });
+
   // Step 4: Verify lock ownership and revoke existing refresh tokens.
   await assertOperationOwnership({
     db,
@@ -1024,7 +1128,7 @@ async function runAdminBootstrap({
       db,
       fv,
       uid: user.uid,
-      previousClaims,
+      previousClaims: rollbackBaselineClaims,
       actorUid,
       operationId,
       generation,
@@ -1073,7 +1177,7 @@ async function runAdminBootstrap({
       db,
       fv,
       uid: user.uid,
-      previousClaims,
+      previousClaims: rollbackBaselineClaims,
       actorUid,
       operationId,
       generation,
@@ -1127,7 +1231,7 @@ async function runAdminBootstrap({
       db,
       fv,
       uid: user.uid,
-      previousClaims,
+      previousClaims: rollbackBaselineClaims,
       actorUid,
       operationId,
       generation,
@@ -1167,7 +1271,7 @@ async function main() {
   const { uid, expectedOperationId, confirmed, revoke, releaseLock } = parseArgs(
     process.argv.slice(2),
   );
-  if (!uid || !confirmed) {
+  if (!uid || !confirmed || (revoke && releaseLock)) {
     console.error(
       'Usage: node scripts/bootstrapAdmin.js --uid <AUTH_UID> [--revoke | --release-lock --expected-operation-id <OP_ID>] --confirm-admin-bootstrap',
     );

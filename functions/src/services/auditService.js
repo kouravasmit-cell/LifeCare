@@ -1,6 +1,7 @@
 'use strict';
 
 const { COLLECTIONS, ROLES } = require('../lib/constants');
+const { resolveCursorSnapshot, slicePageDocs } = require('../lib/pagination');
 const { timestampToIso } = require('../lib/validation');
 
 function sanitizeAuditLog(doc) {
@@ -20,27 +21,33 @@ function sanitizeAuditLog(doc) {
   };
 }
 
-async function listMyAuditLogs({ db }, user, limit = 50) {
-  let snapshot;
-  if (user.role === ROLES.DOCTOR) {
-    snapshot = await db
-      .collection(COLLECTIONS.AUDIT_LOGS)
-      .where('doctorUid', '==', user.uid)
-      .limit(limit)
-      .get();
-  } else {
-    snapshot = await db
-      .collection(COLLECTIONS.AUDIT_LOGS)
-      .where('patientUid', '==', user.uid)
-      .limit(limit)
-      .get();
+async function listMyAuditLogs({ db }, user, options = 50) {
+  const limit = typeof options === 'number' ? options : options?.limit ?? 50;
+  const cursor = typeof options === 'object' ? options?.cursor ?? null : null;
+  const scopeField = user.role === ROLES.DOCTOR ? 'doctorUid' : 'patientUid';
+
+  const cursorSnap = await resolveCursorSnapshot(
+    db,
+    COLLECTIONS.AUDIT_LOGS,
+    cursor,
+    (data) => data?.[scopeField] === user.uid,
+  );
+
+  let queryRef = db
+    .collection(COLLECTIONS.AUDIT_LOGS)
+    .where(scopeField, '==', user.uid)
+    .orderBy('timestamp', 'desc');
+  if (cursorSnap) {
+    queryRef = queryRef.startAfter(cursorSnap);
   }
+  const snapshot = await queryRef.limit(limit + 1).get();
+  const { pageDocs, nextCursor, hasMore } = slicePageDocs(snapshot.docs, limit);
 
-  const logs = snapshot.docs
-    .map((doc) => sanitizeAuditLog(doc.data()))
-    .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
-
-  return { logs };
+  return {
+    logs: pageDocs.map((doc) => sanitizeAuditLog(doc.data())),
+    nextCursor,
+    hasMore,
+  };
 }
 
 module.exports = {

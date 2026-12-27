@@ -62,12 +62,16 @@ async function main() {
     adminPassword,
     'Local Emulator Admin',
   );
-  await auth.setCustomUserClaims(adminUser.uid, { role: ROLES.ADMIN });
+  await auth.setCustomUserClaims(adminUser.uid, {
+    role: ROLES.ADMIN,
+    adminGen: 1,
+  });
   await db.collection(COLLECTIONS.ADMINS).doc(adminUser.uid).set({
     uid: adminUser.uid,
     status: ADMIN_STATUSES.ACTIVE,
     operationId: 'seed-emulator-admin',
     generation: 1,
+    activeGeneration: 1,
     lock: null,
     reconciliationRequired: false,
     failureStage: null,

@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   query: vi.fn(),
   where: vi.fn(),
   orderBy: vi.fn(),
+  limit: vi.fn(),
   serverTimestamp: vi.fn(() => ({ __serverTimestamp: true })),
 }));
 
@@ -22,6 +23,7 @@ vi.mock('firebase/firestore', () => ({
   query: mocks.query,
   where: mocks.where,
   orderBy: mocks.orderBy,
+  limit: mocks.limit,
   serverTimestamp: mocks.serverTimestamp,
 }));
 
@@ -58,6 +60,8 @@ describe('medicalRecordsService', () => {
     mocks.where.mockImplementation((...args) => ({ op: 'where', args }));
     mocks.orderBy.mockReset();
     mocks.orderBy.mockImplementation((...args) => ({ op: 'orderBy', args }));
+    mocks.limit.mockReset();
+    mocks.limit.mockImplementation((...args) => ({ op: 'limit', args }));
     mocks.serverTimestamp.mockClear();
   });
 
@@ -302,6 +306,7 @@ describe('medicalRecordsService', () => {
         'uid-patient-1',
       );
       expect(mocks.orderBy).toHaveBeenCalledWith('createdAt', 'desc');
+      expect(mocks.limit).toHaveBeenCalledWith(100);
       expect(mocks.query).toHaveBeenCalledTimes(1);
       expect(records).toEqual([
         {

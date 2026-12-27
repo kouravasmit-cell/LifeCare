@@ -1,78 +1,96 @@
-# LifeCare – Project Architecture
+# LifeCare — Project Architecture
 
 ## 1. Project Overview
 
-LifeCare is a Lifelong Digital Healthcare Record Management System designed to maintain an individual's medical history throughout their lifetime.
+LifeCare is a Lifelong Digital Healthcare Record Management System (`lifecare-b546d`) designed to maintain an individual's medical history throughout their lifetime across three strictly separated portals:
 
-The current implementation delivers the **Patient Portal** (patient registration, login, profile management with a Patient ID, and patient-submitted unverified medical records) backed by Firebase Authentication and Cloud Firestore, with full local development support via the Firebase Local Emulator Suite.
+1. **Patient Portal (`/dashboard/*`):** Registration, login, profile management (`LC-<uid>`), patient-submitted unverified medical records, verified doctor discovery, scoped time-limited consent grant/revocation, and personal audit history.
+2. **Doctor Portal (`/doctor/*`):** Separate registration/login starting in `pending` verification, verification status & resubmission, profile management, read-only access to consented patient records via the backend API, and doctor audit history.
+3. **Admin Portal (`/admin/*`):** Privileged doctor verification review (requiring independent external verification method and evidence reference), doctor suspension/rejection, and read-only server audit log inspection.
+
+> **Important:** Local emulator development and verification are complete (`Phase 5A–5H`), but the application is **not deployed to production**. Production launch remains blocked on infrastructure prerequisites listed in Section 8.
 
 ## 2. Technology Stack
 
-### Frontend
-- React 19
-- Vite 8
-- JavaScript (JSX)
-- CSS
+### Frontend (`frontend/`)
+- React 19 + Vite 8 + JavaScript (JSX) + React Router DOM 7
+- Firebase JS SDK (`firebase@^13.5.0`, Auth + Firestore; `firebase/app-check` available for production setup)
+- Vitest + React Testing Library + ESLint
 
-### Backend & Local Development Services
-LifeCare currently communicates directly from the React frontend to Firebase services via the Firebase JS SDK. A Node.js Cloud Functions backend is planned for future Doctor Portal workflows and is not yet implemented.
+### Backend (`functions/`)
+- Node.js (configured `engines.node: "22"`, local host tested on Node 26)
+- Express.js 5 on Firebase Cloud Functions Gen 2 (`onRequest`, `cors: false`, `maxInstances: 10`, `region: "us-central1"`)
+- `firebase-admin@13.10.0` (Auth, Firestore, App Check verifier) & `firebase-functions@6.6.0`
+- Node.js built-in test runner (`node --test`), `@firebase/rules-unit-testing`, ESLint
 
-- Firebase Authentication (Email/Password)
-- Cloud Firestore
-- Firebase JavaScript SDK (`v13.5.0`)
-- Firebase Local Emulator Suite (`auth` on `127.0.0.1:9099`, `firestore` on `127.0.0.1:8080`, Emulator UI on `127.0.0.1:4000`)
+## 3. System Architecture & Security Boundaries
 
-## 3. System Architecture
-
-The application currently follows a client-to-Firebase architecture, with environment-gated local emulator routing during development:
-
-- **Development (`import.meta.env.DEV === true`):** `frontend/src/firebase/firebase.js` initializes the Firebase app once (`getApps()`) and connects `auth` (`127.0.0.1:9099`) and `db` (`127.0.0.1:8080`) using HMR-safe guards. Test data stays strictly in local emulators.
-- **Production Builds (`import.meta.env.DEV === false`):** Emulator connection code is excluded from the built bundle (`frontend/dist/`), targeting Firebase project `lifecare-b546d`.
-
-### Current Modules
-1. **Authentication & Session Layer (`frontend/src/App.jsx`):** Handles registration, login, logout, validation, error mapping, and `onAuthStateChanged` session restoration.
-2. **Patient Profile Management (`frontend/src/App.jsx`):** Runs a Firestore transaction (`ensurePatientProfile`) on `users/{uid}` to generate/preserve `patientId` (`LC-<uid>`) and manage `fullName` and `phoneNumber`.
-3. **Medical Records Module (`frontend/src/components/MedicalRecords.jsx`, `frontend/src/services/medicalRecordsService.js`):** Allows signed-in patients to submit unverified medical records and view their history ordered by `createdAt` descending.
-4. **Placeholder Dashboard Sections (`frontend/src/App.jsx`):** `Upload Reports` and `Doctor Information` are UI placeholders only.
+- **Development (`import.meta.env.DEV === true`):** `frontend/src/firebase/firebase.js` connects to local Auth (`127.0.0.1:9099`) and Firestore (`127.0.0.1:8080`) emulators; `frontend/src/services/apiClient.js` defaults to `http://127.0.0.1:5001/lifecare-b546d/us-central1/api`.
+- **Production Builds (`import.meta.env.DEV === false`):** Vite strips all loopback emulator endpoints from `frontend/dist/`; API calls require `VITE_API_BASE_URL` and fail closed (`503 api_unconfigured`) when unset.
+- **Direct Client-to-Firestore Access:** Strictly limited to patient-owned `users/{uid}`, patient-owned `medicalRecords/{recordId}`, doctor self-read `doctors/{uid}`, patient self-read `patientConsents/{consentId}`, and verified-only `doctorDirectory/{doctorUid}`. Doctors can **never** read `medicalRecords` or `patientConsents` directly via the client SDK.
+- **Trusted Backend API (`functions/src/app.js`):**
+  - Security headers (`X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cache-Control: no-store`) set before `cors()` and `express.json({ limit: '32kb' })`.
+  - Environment-aware CORS (`functions/src/lib/cors.js`): exact **`https://` origins only** in production via `ALLOWED_ORIGINS` (no wildcards, no HTTP, no paths/query/credentials); loopback HTTP origins permitted only in local emulator/dev/test mode.
+  - Firebase App Check gate (`functions/src/middleware/appCheck.js`): fail-closed in production (default required outside dev/emulator/test unless `REQUIRE_APP_CHECK=false`; returns `503` if verifier missing, `401` if header missing/invalid). `/health` remains exempt.
+  - Authentication (`functions/src/middleware/auth.js`): `auth.verifyIdToken(token, true)` checks signature, expiry, revocation, and disabled status.
+  - Email Verification (`createRequireEmailVerified`): fail-closed (`403 email_not_verified`) in production by default for doctor registration/resubmission, consent grant, doctor PHI reads, and all `/admin/*` endpoints (consent **revocation** stays allowed for patient safety).
+  - Rate Limiting (`functions/src/middleware/rateLimit.js`): injectable store contract returning HTTP `429` + `Retry-After` (and fail-closed `503` on store error). An in-memory store exists strictly for local tests; production requires distributed edge limiting (Cloud Armor / API Gateway / Redis).
+  - Fenced Admin Gate (`createRequireActiveAdmin`): requires `role === "admin"`, `admins/{uid}.status === "active"`, **and** matching fencing token (`decoded.adminGen === admins/{uid}.activeGeneration`).
+  - Deduplicated 401 Session Handling (`apiClient.js` + `AuthContext.jsx`): simultaneous `401` responses collapse to one `signOut`, stale `401`s from previous accounts are ignored, and ordinary `403` errors never sign out the user.
 
 ## 4. Database Architecture (Cloud Firestore)
 
-### Collection: `users`
-- **Document ID:** Firebase Auth `uid`
-- **Fields:** `patientId` (`LC-<uid>`), `fullName`, `phoneNumber`
+| Collection | Client Access | Purpose |
+|---|---|---|
+| `users/{uid}` | Owner patient read/create/update (no delete; patient role only) | `patientId` (`LC-<uid>`), `fullName`, `phoneNumber` |
+| `medicalRecords/{recordId}` | Owner patient read/create (strict schema, 6 categories, `YYYY-MM-DD`, `unverified`; no update/delete) | Patient-submitted medical history; doctor reads exclusively via backend |
+| `doctors/{doctorUid}` | Owner doctor read only; server-only writes | Verification status, self-reported metadata, independent verification evidence |
+| `doctorDirectory/{doctorUid}` | Auth read where `status == 'verified'`; server-only writes | Minimal non-PII public projection (no email/phone) |
+| `doctorVerificationRequests/{requestId}` | Server-only (`allow read, write: if false`) | Verification submission & review history |
+| `patientConsents/{consentId}` | Owner patient read only; server-only writes | Explicit scopes (`categories` or `records` only), max 365-day expiry, revocable |
+| `admins/{adminUid}` | Server-only (`allow read, write: if false`) | `status`, `operationId`, `generation`, `activeGeneration`, `lock`, reconciliation flags |
+| `auditLogs/{eventId}` | Server-only append-only (`allow read, write: if false`) | Non-PHI security & lifecycle audit trail |
 
-### Collection: `medicalRecords`
-- **Document ID:** Auto-generated
-- **Fields:**
-  - `patientUid`: Owner patient's Firebase Auth `uid`
-  - `title`: Record title (1–100 chars)
-  - `category`: Record category (`<= 50` chars)
-  - `doctorName`: Free-text clinician name (`<= 100` chars)
-  - `hospitalName`: Free-text facility name (`<= 150` chars)
-  - `visitDate`: `YYYY-MM-DD` string (10 chars)
-  - `diagnosis`: Diagnosis or notes (`<= 2000` chars)
-  - `submittedByUid`: Submitter's `uid`
-  - `submittedByRole`: `"patient"`
-  - `verificationStatus`: `"unverified"`
-  - `createdAt`: Firestore server timestamp (`request.time`)
-- **Composite Index (`firestore.indexes.json`):** `medicalRecords` (`patientUid` `ASCENDING`, `createdAt` `DESCENDING`).
+### Composite Indexes (`firestore.indexes.json`)
+- `medicalRecords`: `(patientUid ASC, createdAt DESC)` and `(patientUid ASC, category ASC, createdAt DESC)`
+- `doctors`: `(status ASC, createdAt DESC)`
+- `patientConsents`: `(patientUid ASC, createdAt DESC)`, `(doctorUid ASC, status ASC)`, and `(doctorUid ASC, status ASC, createdAt DESC)`
+- `auditLogs`: `(eventType ASC, timestamp DESC)`, `(doctorUid ASC, timestamp DESC)`, and `(patientUid ASC, timestamp DESC)`
 
-## 5. Current Security Baseline (`firestore.rules`)
+### Server-Side Cursor Pagination (`functions/src/lib/pagination.js`)
+Bounded (`limit` 1..100) document-ID cursor pagination via `startAfter(cursorSnap)` (with server-side ownership and filter validation; rejects invalid/cross-tenant/cross-filter cursors with `400 invalid_cursor`) is enforced on `/admin/verification-requests`, `/admin/audit-logs`, `/audit/me`, `/consents/patient`, `/doctor/patients`, and `/doctor/patients/:patientUid/records`. Patient direct SDK `getMedicalRecords` enforces `limit(100)`.
 
-### `users/{userId}`
-- Authenticated ownership required (`request.auth != null && request.auth.uid == userId`).
-- Users can read, create (exact allowed keys and `patientId == 'LC-' + request.auth.uid`), and update only `fullName` and `phoneNumber` (with immutable `patientId`).
-- Deletion is disabled (`allow delete: if false;`).
+## 5. Out-of-Band Administrator Lifecycle (`functions/scripts/bootstrapAdmin.js`)
 
-### `medicalRecords/{recordId}`
-- Patients can read only records where `resource.data.patientUid == request.auth.uid`.
-- Patients can create records only with all required keys, `patientUid == request.auth.uid`, `submittedByUid == request.auth.uid`, `submittedByRole == 'patient'`, `verificationStatus == 'unverified'`, validated field types/lengths, and `createdAt == request.time`.
-- Client updates and deletions are disabled (`allow update, delete: if false;`), preventing patients from altering submitted records or spoofing verified status.
+- Excluded from Cloud Functions deploy bundle via `firebase.json` (`"scripts"` ignored).
+- Distributed per-UID Firestore lock (`admins/{uid}.lock`), monotonic `generation`, fencing token (`adminGen` / `activeGeneration`), live post-lock Auth claim re-read, and rollback stripping `role: "admin"` and `adminGen`.
+- **Residual limitation:** Firebase Auth and Cloud Firestore do not share a transaction; a delayed Auth RPC after manual lock override can still write a stale Auth claim, though the fencing token prevents it from authorizing `/admin/*` even after a future re-grant.
 
-## 6. Planned Architecture Enhancements (Not Yet Implemented)
+## 6. Key Documentation
+- [ADMIN_AND_VERIFICATION_RUNBOOK.md](ADMIN_AND_VERIFICATION_RUNBOOK.md) — Admin bootstrap, revoke, fencing migration, lock recovery, email verification, App Check, CORS, and manual verification SOP.
+- [PHASE_5_SECURITY_AND_TESTING_REPORT.md](PHASE_5_SECURITY_AND_TESTING_REPORT.md) — Phase 5A–5G security audit and validation report.
+- [PHASE_5H_REMAINING_WORK_REPORT.md](PHASE_5H_REMAINING_WORK_REPORT.md) — Phase 5H hardening, technical debt, dependency audit, and infrastructure assessment.
 
-- **Role Isolation & Routing:** Separate `AuthContext` and client routes (`/patient/*` vs. `/doctor/*`), gating `ensurePatientProfile` so doctor accounts do not create patient profiles.
-- **Doctor Verification & Custom Claims:** Server-side doctor credential verification assigning Firebase Auth custom claims via Node.js Cloud Functions + Firebase Admin SDK.
-- **Explicit Patient Consent:** Revocable, time-limited `accessGrants` controlling which doctor can view/add/verify specific patient records.
-- **Secure Backend Authorization & Audit Logging:** Node.js Cloud Functions mediating doctor PHI reads, verified record creation, patient-record verification, and append-only `auditLogs`.
-- **File Uploads & Bundle Optimization:** Firebase Storage (`storage.rules`) for `Upload Reports` and Vite code-splitting to address the ~827 KB single-chunk bundle warning.
+## 7. Local Development (Windows PowerShell)
+
+```powershell
+# Terminal 1 — Local Firebase Emulators (Auth, Firestore, Functions)
+firebase.cmd emulators:start --only auth,firestore,functions --project lifecare-b546d
+
+# Terminal 2 — Seed synthetic local emulator accounts (loopback-guarded)
+$env:FIREBASE_AUTH_EMULATOR_HOST='127.0.0.1:9099'
+$env:FIRESTORE_EMULATOR_HOST='127.0.0.1:8080'
+node functions/scripts/seedEmulator.js
+
+# Terminal 3 — Vite frontend
+npm.cmd --prefix frontend run dev -- --host 127.0.0.1 --port 5173 --strictPort
+```
+
+## 8. Production-Readiness Blockers (Pending Infrastructure)
+1. **Firebase Blaze plan** with budget alerts (required for Cloud Functions Gen 2 deployment and private Cloud Storage).
+2. **Private Cloud Storage** (`storage.rules`) for encrypted doctor license uploads & patient report uploads.
+3. **External regulatory verification registry** integration (current doctor credentials are self-reported metadata verified manually by admins).
+4. **Production Firebase App Check** provider registration (reCAPTCHA Enterprise) and frontend `initializeAppCheck` initialization.
+5. **Distributed edge rate limiting** (Cloud Armor / API Gateway / Redis-backed shared store).
+6. **Production `ALLOWED_ORIGINS`** (`https://` exact origins only) and real SMTP email verification UX.
+7. **Dependency & runtime alignment:** Planned breaking upgrade from `firebase-admin@13.10.0` / `firebase-functions@6.6.0` (resolving transitive `uuid <11.1.1`), Node 22 parity, and JDK `>= 25` for `firebase-tools@16`.

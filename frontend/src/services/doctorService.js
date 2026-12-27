@@ -48,12 +48,31 @@ export function listVerifiedDoctors(user, search = '') {
   return apiRequest(user, `/doctors/verified${qs ? `?${qs}` : ''}`);
 }
 
-export function listAuthorizedPatients(user) {
-  return apiRequest(user, '/doctor/patients');
+export function listAuthorizedPatients(user, { limit, cursor } = {}) {
+  const params = new URLSearchParams();
+  if (limit) {
+    params.set('limit', String(limit));
+  }
+  if (cursor) {
+    params.set('cursor', cursor);
+  }
+  const qs = params.toString();
+  return apiRequest(user, `/doctor/patients${qs ? `?${qs}` : ''}`);
 }
 
-export function getAuthorizedPatientRecords(user, patientUid, consentId) {
+export function getAuthorizedPatientRecords(
+  user,
+  patientUid,
+  consentId,
+  { limit, cursor } = {},
+) {
   const params = new URLSearchParams({ consentId });
+  if (limit) {
+    params.set('limit', String(limit));
+  }
+  if (cursor) {
+    params.set('cursor', cursor);
+  }
   return apiRequest(
     user,
     `/doctor/patients/${encodeURIComponent(patientUid)}/records?${params.toString()}`,

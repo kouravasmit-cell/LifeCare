@@ -2,6 +2,7 @@ import {
   addDoc,
   collection,
   getDocs,
+  limit,
   orderBy,
   query,
   serverTimestamp,
@@ -9,6 +10,8 @@ import {
 } from 'firebase/firestore';
 
 import { db } from '../firebase/firebase';
+
+export const MAX_MEDICAL_RECORDS_PAGE_SIZE = 100;
 
 export const MEDICAL_RECORD_CATEGORIES = Object.freeze([
   'Laboratory Report',
@@ -229,11 +232,19 @@ export async function addMedicalRecord(user, formData) {
   return addDoc(recordsRef, record);
 }
 
-// Retrieve records belonging to the signed-in patient
-export async function getMedicalRecords(user) {
+// Retrieve records belonging to the signed-in patient (bounded page limit)
+export async function getMedicalRecords(
+  user,
+  pageLimit = MAX_MEDICAL_RECORDS_PAGE_SIZE,
+) {
   if (!user?.uid) {
     throw new Error('User authentication is required.');
   }
+
+  const safeLimit =
+    Number.isSafeInteger(pageLimit) && pageLimit > 0
+      ? Math.min(pageLimit, MAX_MEDICAL_RECORDS_PAGE_SIZE)
+      : MAX_MEDICAL_RECORDS_PAGE_SIZE;
 
   const recordsRef = collection(db, 'medicalRecords');
 
@@ -241,6 +252,7 @@ export async function getMedicalRecords(user) {
     recordsRef,
     where('patientUid', '==', user.uid),
     orderBy('createdAt', 'desc'),
+    limit(safeLimit),
   );
 
   const snapshot = await getDocs(recordsQuery);

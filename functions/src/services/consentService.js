@@ -11,6 +11,7 @@ const {
 } = require('../lib/constants');
 const { HttpError } = require('../lib/errors');
 const { writeAuditLogInTransaction } = require('../lib/audit');
+const { resolveCursorSnapshot, slicePageDocs } = require('../lib/pagination');
 const {
   requireDocumentId,
   timestampToIso,
@@ -98,7 +99,10 @@ async function grantConsent(
     }
 
     const doctor = doctorSnap.data();
-    if (doctor.status !== DOCTOR_STATUSES.VERIFIED) {
+    if (
+      doctor.role !== ROLES.DOCTOR ||
+      doctor.status !== DOCTOR_STATUSES.VERIFIED
+    ) {
       throw new HttpError(
         403,
         'doctor_not_verified',
@@ -164,22 +168,37 @@ async function grantConsent(
   };
 }
 
-async function listPatientConsents({ db, now }, patientUser) {
+async function listPatientConsents(
+  { db, now },
+  patientUser,
+  { limit = 50, cursor = null } = {},
+) {
   const nowMs = now();
-  const snapshot = await db
+  const cursorSnap = await resolveCursorSnapshot(
+    db,
+    COLLECTIONS.PATIENT_CONSENTS,
+    cursor,
+    (data) => data?.patientUid === patientUser.uid,
+  );
+  let queryRef = db
     .collection(COLLECTIONS.PATIENT_CONSENTS)
     .where('patientUid', '==', patientUser.uid)
-    .get();
+    .orderBy('createdAt', 'desc');
+  if (cursorSnap) {
+    queryRef = queryRef.startAfter(cursorSnap);
+  }
+  const snapshot = await queryRef.limit(limit + 1).get();
+  const { pageDocs, nextCursor, hasMore } = slicePageDocs(snapshot.docs, limit);
 
-  const consents = snapshot.docs
-    .map((doc) => sanitizeConsent(doc.data(), nowMs))
-    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-
-  return { consents };
+  return {
+    consents: pageDocs.map((doc) => sanitizeConsent(doc.data(), nowMs)),
+    nextCursor,
+    hasMore,
+  };
 }
 
 async function revokeConsent(
-  { db, FieldValue },
+  { db, FieldValue, now },
   patientUser,
   rawConsentId,
   correlationId,
@@ -236,7 +255,7 @@ async function revokeConsent(
   });
 
   return {
-    consent: sanitizeConsent(updated, Date.now()),
+    consent: sanitizeConsent(updated, now()),
   };
 }
 

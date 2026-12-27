@@ -20,6 +20,26 @@ function sendError(res, error, correlationId) {
     });
   }
 
+  if (error?.type === 'entity.parse.failed') {
+    return res.status(400).json({
+      error: {
+        code: 'invalid_json',
+        message: 'Request body must be valid JSON.',
+        correlationId,
+      },
+    });
+  }
+
+  if (error?.type === 'entity.too.large') {
+    return res.status(413).json({
+      error: {
+        code: 'payload_too_large',
+        message: 'Request body exceeds the maximum allowed size.',
+        correlationId,
+      },
+    });
+  }
+
   // Never leak stack traces, internal error messages, or PHI.
   console.error('Unhandled API error', {
     correlationId,

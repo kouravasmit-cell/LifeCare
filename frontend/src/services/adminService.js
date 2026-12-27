@@ -1,9 +1,15 @@
 import { apiRequest } from './apiClient';
 
-export function listVerificationRequests(user, status = '') {
+export function listVerificationRequests(user, status = '', { limit, cursor } = {}) {
   const params = new URLSearchParams();
   if (status) {
     params.set('status', status);
+  }
+  if (limit) {
+    params.set('limit', String(limit));
+  }
+  if (cursor) {
+    params.set('cursor', cursor);
   }
   const qs = params.toString();
   return apiRequest(user, `/admin/verification-requests${qs ? `?${qs}` : ''}`);
@@ -29,10 +35,16 @@ export function decideDoctorVerification(
   );
 }
 
-export function listAdminAuditLogs(user, eventType = '') {
+export function listAdminAuditLogs(user, eventType = '', { limit, cursor } = {}) {
   const params = new URLSearchParams();
   if (eventType) {
     params.set('eventType', eventType);
+  }
+  if (limit) {
+    params.set('limit', String(limit));
+  }
+  if (cursor) {
+    params.set('cursor', cursor);
   }
   const qs = params.toString();
   return apiRequest(user, `/admin/audit-logs${qs ? `?${qs}` : ''}`);

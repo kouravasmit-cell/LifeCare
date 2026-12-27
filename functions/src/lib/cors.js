@@ -9,17 +9,29 @@ const LOCAL_DEV_ORIGINS = Object.freeze([
   'http://127.0.0.1:4173',
 ]);
 
-function normalizeOrigin(rawOrigin) {
+function normalizeOrigin(rawOrigin, { requireHttps = false } = {}) {
   if (typeof rawOrigin !== 'string') {
     return null;
   }
   const trimmed = rawOrigin.trim();
-  if (!trimmed || trimmed === '*') {
+  if (!trimmed || trimmed === '*' || trimmed.includes('*')) {
     return null;
   }
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    const protocolAllowed = requireHttps
+      ? parsed.protocol === 'https:'
+      : parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    if (!protocolAllowed) {
+      return null;
+    }
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== '/' ||
+      parsed.search ||
+      parsed.hash
+    ) {
       return null;
     }
     return parsed.origin;
@@ -28,13 +40,13 @@ function normalizeOrigin(rawOrigin) {
   }
 }
 
-function parseAllowedOrigins(rawValue) {
+function parseAllowedOrigins(rawValue, options = {}) {
   if (typeof rawValue !== 'string' || !rawValue.trim()) {
     return [];
   }
   const origins = new Set();
   for (const part of rawValue.split(',')) {
-    const normalized = normalizeOrigin(part);
+    const normalized = normalizeOrigin(part, options);
     if (normalized) {
       origins.add(normalized);
     }
@@ -51,14 +63,18 @@ function isLocalDevEnvironment(env = process.env) {
 }
 
 function resolveAllowedOrigins(env = process.env) {
-  const configured = parseAllowedOrigins(env.ALLOWED_ORIGINS);
-  if (isLocalDevEnvironment(env)) {
+  const isLocal = isLocalDevEnvironment(env);
+  const configured = parseAllowedOrigins(env.ALLOWED_ORIGINS, {
+    requireHttps: !isLocal,
+  });
+  if (isLocal) {
     return [...new Set([...LOCAL_DEV_ORIGINS, ...configured])];
   }
   return configured;
 }
 
 function createCorsOptions(env = process.env) {
+  const requireHttps = !isLocalDevEnvironment(env);
   const allowedOriginSet = new Set(resolveAllowedOrigins(env));
   return {
     origin(requestOrigin, callback) {
@@ -66,7 +82,7 @@ function createCorsOptions(env = process.env) {
       if (!requestOrigin) {
         return callback(null, true);
       }
-      const normalized = normalizeOrigin(requestOrigin);
+      const normalized = normalizeOrigin(requestOrigin, { requireHttps });
       if (normalized && allowedOriginSet.has(normalized)) {
         return callback(null, true);
       }

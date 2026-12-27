@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { useAuth } from '../../hooks/useAuth';
 import { listMyAuditLogs } from '../../services/auditService';
@@ -6,19 +6,43 @@ import { listMyAuditLogs } from '../../services/auditService';
 export function DoctorAccessHistoryPage() {
   const { currentUser } = useAuth();
   const [logs, setLogs] = useState([]);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
+  const versionRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      versionRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
+    const version = ++versionRef.current;
     async function load() {
       try {
+        setLoading(true);
+        setError('');
         const res = await listMyAuditLogs(currentUser, 50);
-        if (active) setLogs(res.logs || []);
+        if (active && isMountedRef.current && versionRef.current === version) {
+          setLogs(res.logs || []);
+          setNextCursor(res.nextCursor || null);
+          setHasMore(Boolean(res.hasMore && res.nextCursor));
+        }
       } catch (err) {
-        if (active) setError(err.message);
+        if (active && isMountedRef.current && versionRef.current === version) {
+          setError(err.message);
+        }
       } finally {
-        if (active) setLoading(false);
+        if (active && isMountedRef.current && versionRef.current === version) {
+          setLoading(false);
+        }
       }
     }
     load();
@@ -26,6 +50,29 @@ export function DoctorAccessHistoryPage() {
       active = false;
     };
   }, [currentUser]);
+
+  async function handleLoadMore() {
+    if (!hasMore || !nextCursor || loadingMore) return;
+    const version = ++versionRef.current;
+    try {
+      setLoadingMore(true);
+      setError('');
+      const res = await listMyAuditLogs(currentUser, 50, nextCursor);
+      if (isMountedRef.current && versionRef.current === version) {
+        setLogs((prev) => [...prev, ...(res.logs || [])]);
+        setNextCursor(res.nextCursor || null);
+        setHasMore(Boolean(res.hasMore && res.nextCursor));
+      }
+    } catch (err) {
+      if (isMountedRef.current && versionRef.current === version) {
+        setError(err.message);
+      }
+    } finally {
+      if (isMountedRef.current && versionRef.current === version) {
+        setLoadingMore(false);
+      }
+    }
+  }
 
   return (
     <section className="content-panel">
@@ -60,6 +107,18 @@ export function DoctorAccessHistoryPage() {
           ))
         )}
       </div>
+      {hasMore && nextCursor && (
+        <div className="profile-actions">
+          <button
+            className="records-retry-button"
+            type="button"
+            disabled={loadingMore}
+            onClick={handleLoadMore}
+          >
+            {loadingMore ? 'Loading more...' : 'Load More'}
+          </button>
+        </div>
+      )}
     </section>
   );
 }

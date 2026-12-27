@@ -13,8 +13,16 @@ export function grantConsent(user, payload) {
   });
 }
 
-export function listPatientConsents(user) {
-  return apiRequest(user, '/consents/patient');
+export function listPatientConsents(user, { limit, cursor } = {}) {
+  const params = new URLSearchParams();
+  if (limit) {
+    params.set('limit', String(limit));
+  }
+  if (cursor) {
+    params.set('cursor', cursor);
+  }
+  const qs = params.toString();
+  return apiRequest(user, `/consents/patient${qs ? `?${qs}` : ''}`);
 }
 
 export function revokeConsent(user, consentId) {

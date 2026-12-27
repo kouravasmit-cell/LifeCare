@@ -2,6 +2,7 @@
 
 const { onRequest } = require('firebase-functions/v2/https');
 const { initializeApp, getApps } = require('firebase-admin/app');
+const { getAppCheck } = require('firebase-admin/app-check');
 const { getAuth } = require('firebase-admin/auth');
 const {
   getFirestore,
@@ -16,10 +17,13 @@ if (getApps().length === 0) {
 }
 
 const app = createApiApp({
+  appCheck: getAppCheck(),
   auth: getAuth(),
   db: getFirestore(),
   FieldValue,
   Timestamp,
+  // Distributed edge rate limiting (Cloud Armor / API Gateway / Redis store)
+  // must be configured before production launch; do not use an in-memory map here.
 });
 
 exports.api = onRequest(

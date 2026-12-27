@@ -1,3 +1,27 @@
+const INVALID_TOKEN_ERROR_CODES = new Set([
+  'auth/invalid-refresh-token',
+  'auth/user-token-expired',
+  'auth/user-not-found',
+  'auth/user-disabled',
+]);
+
+let unauthorizedHandler = null;
+
+export function registerUnauthorizedHandler(handler) {
+  unauthorizedHandler = typeof handler === 'function' ? handler : null;
+  return () => {
+    if (unauthorizedHandler === handler) {
+      unauthorizedHandler = null;
+    }
+  };
+}
+
+function notifyUnauthorized(uid, code) {
+  if (typeof unauthorizedHandler === 'function') {
+    unauthorizedHandler({ uid, status: 401, code });
+  }
+}
+
 export function getApiBaseUrl() {
   const configured = import.meta.env.VITE_API_BASE_URL;
   if (typeof configured === 'string' && configured.trim().length > 0) {
@@ -31,7 +55,17 @@ export async function apiRequest(user, path, { method = 'GET', body } = {}) {
     throw error;
   }
 
-  const idToken = await user.getIdToken();
+  const requestUid = user.uid || null;
+  let idToken;
+  try {
+    idToken = await user.getIdToken();
+  } catch (tokenError) {
+    if (INVALID_TOKEN_ERROR_CODES.has(tokenError?.code)) {
+      notifyUnauthorized(requestUid, tokenError.code);
+    }
+    throw tokenError;
+  }
+
   const headers = {
     Authorization: `Bearer ${idToken}`,
   };
@@ -54,12 +88,16 @@ export async function apiRequest(user, path, { method = 'GET', body } = {}) {
   }
 
   if (!response.ok) {
+    const code = payload?.error?.code || 'request_failed';
     const error = new Error(
       payload?.error?.message || 'Unable to complete the request. Please try again.',
     );
     error.status = response.status;
-    error.code = payload?.error?.code || 'request_failed';
+    error.code = code;
     error.correlationId = payload?.error?.correlationId || null;
+    if (response.status === 401) {
+      notifyUnauthorized(requestUid, code);
+    }
     throw error;
   }
 

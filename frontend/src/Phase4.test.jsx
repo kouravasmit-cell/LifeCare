@@ -50,6 +50,7 @@ vi.mock('./services/medicalRecordsService', async (importOriginal) => {
 vi.mock('./services/apiClient', () => ({
   apiRequest: mocks.apiRequest,
   getApiBaseUrl: () => 'http://127.0.0.1:5001/test',
+  registerUnauthorizedHandler: vi.fn(() => () => {}),
 }));
 
 import { AuthProvider } from './context/AuthContext.jsx';

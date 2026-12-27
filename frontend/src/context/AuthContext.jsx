@@ -14,6 +14,7 @@ import {
 
 import { auth, db } from '../firebase/firebase';
 import { AuthContext } from '../hooks/useAuth';
+import { registerUnauthorizedHandler } from '../services/apiClient';
 import { registerDoctorProfile } from '../services/doctorService';
 
 const INVALID_SESSION_AUTH_CODES = new Set([
@@ -148,6 +149,7 @@ export function AuthProvider({ children }) {
   const authSessionListenersRef = useRef(new Set());
   const activeRegistrationRef = useRef(null);
   const activeDoctorRegistrationRef = useRef(null);
+  const unauthorizedSignOutRef = useRef(null);
 
   const isOperationActive = useCallback(
     (mountGeneration) =>
@@ -218,6 +220,68 @@ export function AuthProvider({ children }) {
   }, []);
 
   useEffect(() => {
+    return registerUnauthorizedHandler(({ uid }) => {
+      if (!isMountedRef.current || !uid) {
+        return;
+      }
+      // Never let a delayed 401 from a previous account sign out the new account.
+      if (
+        activeProfileUidRef.current !== uid ||
+        auth.currentUser?.uid !== uid
+      ) {
+        return;
+      }
+      const currentSessionVersion = authSessionVersionRef.current;
+      const inFlight = unauthorizedSignOutRef.current;
+      if (
+        inFlight &&
+        inFlight.uid === uid &&
+        inFlight.sessionVersion === currentSessionVersion
+      ) {
+        return;
+      }
+
+      const startMountGeneration = mountGenerationRef.current;
+      const startAuthEvent = authEventRef.current;
+      const signOutPromise = Promise.resolve()
+        .then(() => signOut(auth))
+        .catch(() => {
+          // Still clear invalid local session state even if Firebase signOut fails.
+        })
+        .finally(() => {
+          if (
+            unauthorizedSignOutRef.current &&
+            unauthorizedSignOutRef.current.promise === signOutPromise
+          ) {
+            unauthorizedSignOutRef.current = null;
+          }
+          if (
+            !isOperationActive(startMountGeneration) ||
+            authEventRef.current !== startAuthEvent ||
+            activeProfileUidRef.current !== uid ||
+            authSessionVersionRef.current !== currentSessionVersion
+          ) {
+            return;
+          }
+          authEventRef.current += 1;
+          lastAuthUidRef.current = null;
+          advanceAuthSession(null, false);
+          resetProfileForUid(null);
+          setCurrentUser(null);
+          setUserRole(null);
+          setDoctorStatus(null);
+          setAuthLoading(false);
+        });
+
+      unauthorizedSignOutRef.current = {
+        uid,
+        sessionVersion: currentSessionVersion,
+        promise: signOutPromise,
+      };
+    });
+  }, [advanceAuthSession, isOperationActive, resetProfileForUid]);
+
+  useEffect(() => {
     let isActive = true;
     isMountedRef.current = true;
     const effectMountGeneration = ++mountGenerationRef.current;
@@ -259,6 +323,26 @@ export function AuthProvider({ children }) {
       const currentProfileEvent = resetProfileForUid(nextUserUid);
 
       if (!user) {
+        setCurrentUser(null);
+        setUserRole(null);
+        setDoctorStatus(null);
+        setAuthLoading(false);
+        return;
+      }
+
+      const matchedDoctorRegistration = isMatchingRegistration(
+        activeDoctorRegistrationRef.current,
+        user,
+      )
+        ? activeDoctorRegistrationRef.current
+        : null;
+
+      if (matchedDoctorRegistration) {
+        if (!matchedDoctorRegistration.uid) {
+          matchedDoctorRegistration.uid = nextUserUid;
+        }
+        // Keep DoctorRegisterPage mounted until POST /doctors/register succeeds,
+        // and never auto-provision a patient profile (users/{uid}) during signup.
         setCurrentUser(null);
         setUserRole(null);
         setDoctorStatus(null);
@@ -328,7 +412,33 @@ export function AuthProvider({ children }) {
             resolvedDoctorStatus = tokenResult?.claims?.doctorStatus || null;
           }
         } catch {
-          // Fall back to patient hint only when claim inspection fails.
+          if (
+            !isActive ||
+            !isOperationActive(effectMountGeneration) ||
+            currentEvent !== authEventRef.current ||
+            currentProfileEvent !== profileLoadVersionRef.current
+          ) {
+            return;
+          }
+          // Fail closed if role claims cannot be inspected so doctor/admin
+          // accounts never fall through to auto-creating a patient profile.
+          if (matchedRegistration) {
+            clearPendingRegistration(matchedRegistration);
+          }
+          authEventRef.current += 1;
+          lastAuthUidRef.current = null;
+          advanceAuthSession(null, false);
+          resetProfileForUid(null);
+          setCurrentUser(null);
+          setUserRole(null);
+          setDoctorStatus(null);
+          setAuthLoading(false);
+          try {
+            await signOut(auth);
+          } catch {
+            // Keep the UI signed out even if clearing the session fails.
+          }
+          return;
         }
 
         if (
@@ -339,24 +449,6 @@ export function AuthProvider({ children }) {
         ) {
           return;
         }
-      }
-
-      const matchedDoctorRegistration = isMatchingRegistration(
-        activeDoctorRegistrationRef.current,
-        user,
-      )
-        ? activeDoctorRegistrationRef.current
-        : null;
-
-      if (matchedDoctorRegistration) {
-        if (!matchedDoctorRegistration.uid) {
-          matchedDoctorRegistration.uid = nextUserUid;
-        }
-        setCurrentUser(user);
-        setUserRole('doctor');
-        setDoctorStatus('pending');
-        // Never auto-provision a patient profile (users/{uid}) during doctor signup.
-        return;
       }
 
       setCurrentUser(user);
@@ -665,8 +757,18 @@ export function AuthProvider({ children }) {
           try {
             await signOut(auth);
           } catch {
-            // Best effort cleanup only.
+            // If signOut fails, still clear local UI state so the user is never routed into /doctor.
+            authEventRef.current += 1;
+            lastAuthUidRef.current = null;
+            advanceAuthSession(null, false);
+            resetProfileForUid(null);
+            setCurrentUser(null);
+            setUserRole(null);
+            setDoctorStatus(null);
+            setAuthLoading(false);
           }
+        } else {
+          setAuthLoading(false);
         }
 
         return {
@@ -684,7 +786,7 @@ export function AuthProvider({ children }) {
         }
       }
     },
-    [advanceAuthSession, isOperationActive],
+    [advanceAuthSession, isOperationActive, resetProfileForUid],
   );
 
   const refreshAuthClaims = useCallback(async () => {

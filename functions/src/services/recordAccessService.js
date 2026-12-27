@@ -10,6 +10,7 @@ const {
 } = require('../lib/constants');
 const { HttpError } = require('../lib/errors');
 const { writeAuditLog } = require('../lib/audit');
+const { resolveCursorSnapshot, slicePageDocs } = require('../lib/pagination');
 const {
   requireDocumentId,
   timestampToIso,
@@ -76,17 +77,35 @@ async function verifyActiveDoctor(db, FieldValue, user, correlationId) {
   return doctor;
 }
 
-async function listAuthorizedPatients({ db, FieldValue, now }, user, correlationId) {
+async function listAuthorizedPatients(
+  { db, FieldValue, now },
+  user,
+  correlationId,
+  { limit = 50, cursor = null } = {},
+) {
   await verifyActiveDoctor(db, FieldValue, user, correlationId);
   const nowMs = now();
 
-  const snapshot = await db
+  const cursorSnap = await resolveCursorSnapshot(
+    db,
+    COLLECTIONS.PATIENT_CONSENTS,
+    cursor,
+    (data) =>
+      data?.doctorUid === user.uid && data?.status === CONSENT_STATUSES.ACTIVE,
+  );
+
+  let queryRef = db
     .collection(COLLECTIONS.PATIENT_CONSENTS)
     .where('doctorUid', '==', user.uid)
     .where('status', '==', CONSENT_STATUSES.ACTIVE)
-    .get();
+    .orderBy('createdAt', 'desc');
+  if (cursorSnap) {
+    queryRef = queryRef.startAfter(cursorSnap);
+  }
+  const snapshot = await queryRef.limit(limit + 1).get();
+  const { pageDocs, nextCursor, hasMore } = slicePageDocs(snapshot.docs, limit);
 
-  const activeConsents = snapshot.docs
+  const activeConsents = pageDocs
     .map((doc) => doc.data())
     .filter((consent) => {
       if (consent.revokedAt) return false;
@@ -122,6 +141,8 @@ async function listAuthorizedPatients({ db, FieldValue, now }, user, correlation
 
   return {
     patients: patientEntries.filter(Boolean),
+    nextCursor,
+    hasMore,
   };
 }
 
@@ -132,7 +153,14 @@ async function listAuthorizedPatients({ db, FieldValue, now }, user, correlation
 async function getAuthorizedPatientRecords(
   { db, FieldValue, now },
   user,
-  { patientUid: rawPatientUid, consentId: rawConsentId, category, recordId },
+  {
+    patientUid: rawPatientUid,
+    consentId: rawConsentId,
+    category,
+    recordId,
+    limit = 50,
+    cursor = null,
+  },
   correlationId,
 ) {
   const doctorUid = user.uid;
@@ -280,7 +308,16 @@ async function getAuthorizedPatientRecords(
 
   // Step 8 & 10: Enforce explicit scope ("categories" or "records" only).
   let records = [];
+  let nextCursor = null;
+  let hasMore = false;
   if (consent.scopeType === CONSENT_SCOPES.CATEGORIES) {
+    if (recordId !== undefined && String(recordId).trim() !== '') {
+      throw new HttpError(
+        400,
+        'invalid_input',
+        'Filtering by recordId is not supported for category-scoped consents.',
+      );
+    }
     const allowedCategories = Array.isArray(consent.allowedCategories)
       ? consent.allowedCategories
       : [];
@@ -323,17 +360,38 @@ async function getAuthorizedPatientRecords(
       }
     }
 
-    const snapshot = await db
-      .collection(COLLECTIONS.MEDICAL_RECORDS)
-      .where('patientUid', '==', consent.patientUid)
-      .get();
-
     const filterCategory =
       category !== undefined && String(category).trim() !== ''
         ? String(category).trim()
         : null;
+    const allowedFilterCategories = filterCategory
+      ? [filterCategory]
+      : [...allowedSet];
 
-    records = snapshot.docs
+    const cursorSnap = await resolveCursorSnapshot(
+      db,
+      COLLECTIONS.MEDICAL_RECORDS,
+      cursor,
+      (data) =>
+        data?.patientUid === consent.patientUid &&
+        allowedSet.has(data?.category) &&
+        (!filterCategory || data?.category === filterCategory),
+    );
+
+    let queryRef = db
+      .collection(COLLECTIONS.MEDICAL_RECORDS)
+      .where('patientUid', '==', consent.patientUid)
+      .where('category', 'in', allowedFilterCategories)
+      .orderBy('createdAt', 'desc');
+    if (cursorSnap) {
+      queryRef = queryRef.startAfter(cursorSnap);
+    }
+    const snapshot = await queryRef.limit(limit + 1).get();
+    const paged = slicePageDocs(snapshot.docs, limit);
+    nextCursor = paged.nextCursor;
+    hasMore = paged.hasMore;
+
+    records = paged.pageDocs
       .filter((doc) => {
         const data = doc.data();
         if (data.patientUid !== consent.patientUid) return false;
@@ -341,9 +399,15 @@ async function getAuthorizedPatientRecords(
         if (filterCategory && data.category !== filterCategory) return false;
         return true;
       })
-      .map((doc) => sanitizeRecord(doc.id, doc.data()))
-      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      .map((doc) => sanitizeRecord(doc.id, doc.data()));
   } else if (consent.scopeType === CONSENT_SCOPES.RECORDS) {
+    if (category !== undefined && String(category).trim() !== '') {
+      throw new HttpError(
+        400,
+        'invalid_input',
+        'Filtering by category is not supported for record-scoped consents.',
+      );
+    }
     const allowedRecordIds = Array.isArray(consent.allowedRecordIds)
       ? consent.allowedRecordIds
       : [];
@@ -389,8 +453,24 @@ async function getAuthorizedPatientRecords(
       idsToFetch = [requestedId];
     }
 
+    if (cursor) {
+      const cursorId = requireDocumentId(cursor, 'Cursor');
+      const idx = idsToFetch.indexOf(cursorId);
+      if (idx < 0) {
+        throw new HttpError(400, 'invalid_cursor', 'Pagination cursor is invalid.');
+      }
+      idsToFetch = idsToFetch.slice(idx + 1);
+    }
+
+    const pagedIds = slicePageDocs(
+      idsToFetch.map((id) => ({ id })),
+      limit,
+    );
+    nextCursor = pagedIds.nextCursor;
+    hasMore = pagedIds.hasMore;
+
     const snaps = await Promise.all(
-      idsToFetch.map((id) =>
+      pagedIds.pageDocs.map(({ id }) =>
         db.collection(COLLECTIONS.MEDICAL_RECORDS).doc(id).get(),
       ),
     );
@@ -445,6 +525,8 @@ async function getAuthorizedPatientRecords(
       expiresAt: timestampToIso(consent.expiresAt),
     },
     records,
+    nextCursor,
+    hasMore,
   };
 }
 
