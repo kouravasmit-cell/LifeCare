@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   authListeners: new Set(),
   signOut: vi.fn(),
   createUserWithEmailAndPassword: vi.fn(),
+  sendEmailVerification: vi.fn(),
   signInWithEmailAndPassword: vi.fn(),
   updateProfile: vi.fn(),
   onAuthStateChanged: vi.fn(),
@@ -16,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   updateDoc: vi.fn(),
   addMedicalRecord: vi.fn(),
   getMedicalRecords: vi.fn(),
+  getMedicalRecordsPage: vi.fn(),
 }));
 
 vi.mock('./firebase/firebase', () => ({
@@ -26,6 +28,7 @@ vi.mock('./firebase/firebase', () => ({
 vi.mock('firebase/auth', () => ({
   createUserWithEmailAndPassword: mocks.createUserWithEmailAndPassword,
   onAuthStateChanged: mocks.onAuthStateChanged,
+  sendEmailVerification: mocks.sendEmailVerification,
   signInWithEmailAndPassword: mocks.signInWithEmailAndPassword,
   signOut: mocks.signOut,
   updateProfile: mocks.updateProfile,
@@ -43,6 +46,13 @@ vi.mock('./services/medicalRecordsService', async (importOriginal) => {
     ...actual,
     addMedicalRecord: mocks.addMedicalRecord,
     getMedicalRecords: mocks.getMedicalRecords,
+    getMedicalRecordsPage: async (user, opts) => {
+      if (mocks.getMedicalRecordsPage.mockImplementation.length > 0 && mocks.getMedicalRecordsPage.getMockImplementation()) {
+        return mocks.getMedicalRecordsPage(user, opts);
+      }
+      const records = await mocks.getMedicalRecords(user);
+      return { records, lastDoc: null, hasMore: false };
+    },
   };
 });
 

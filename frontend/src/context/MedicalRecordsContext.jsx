@@ -8,8 +8,20 @@ import {
 import {
   addMedicalRecord,
   getMedicalRecordErrorMessage,
-  getMedicalRecords,
+  getMedicalRecordsPage,
 } from '../services/medicalRecordsService';
+
+function mergeUniqueRecords(existing, incoming) {
+  const seen = new Set(existing.map((r) => r.id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
 
 const DEFAULT_LOAD_ERROR = 'Unable to load medical records. Please try again.';
 const DEFAULT_SAVE_ERROR = 'Unable to save medical record. Please try again.';
@@ -28,8 +40,11 @@ export function MedicalRecordsProvider({ children }) {
     ownerUid: null,
     sessionVersion: null,
     records: [],
+    lastDoc: null,
+    hasMore: false,
   });
   const [recordsLoading, setRecordsLoading] = useState(false);
+  const [loadingMoreRecords, setLoadingMoreRecords] = useState(false);
   const [recordSaving, setRecordSaving] = useState(false);
   const [recordsError, setRecordsError] = useState('');
   const [saveError, setSaveError] = useState('');
@@ -63,6 +78,14 @@ export function MedicalRecordsProvider({ children }) {
     [currentUserUid, medicalRecordsState, authSessionVersion],
   );
 
+  const hasMoreRecords = Boolean(
+    currentUserUid &&
+      medicalRecordsState.ownerUid === currentUserUid &&
+      medicalRecordsState.sessionVersion === authSessionVersion &&
+      medicalRecordsState.hasMore &&
+      medicalRecordsState.lastDoc,
+  );
+
   const resetRecordsForSession = useCallback(
     (nextUid, nextSessionVersion, nextLoading) => {
       if (!isMountedRef.current) {
@@ -79,11 +102,14 @@ export function MedicalRecordsProvider({ children }) {
         ownerUid: null,
         sessionVersion: null,
         records: [],
+        lastDoc: null,
+        hasMore: false,
       });
       setRecordsError('');
       setSaveError('');
       setRefreshNotice('');
       setRecordSaving(false);
+      setLoadingMoreRecords(false);
       setRecordsLoading(nextLoading);
     },
     [],
@@ -140,10 +166,13 @@ export function MedicalRecordsProvider({ children }) {
           ownerUid: null,
           sessionVersion: null,
           records: [],
+          lastDoc: null,
+          hasMore: false,
         });
         setRecordsError('');
         setSaveError('');
         setRefreshNotice('');
+        setLoadingMoreRecords(false);
         setRecordsLoading(false);
       }
       return () => {
@@ -168,13 +197,20 @@ export function MedicalRecordsProvider({ children }) {
         current.ownerUid === targetUid &&
         current.sessionVersion === targetSessionVersion
           ? current
-          : { ownerUid: null, sessionVersion: null, records: [] },
+          : {
+              ownerUid: null,
+              sessionVersion: null,
+              records: [],
+              lastDoc: null,
+              hasMore: false,
+            },
       );
       setRecordsLoading(true);
+      setLoadingMoreRecords(false);
       setRecordsError('');
 
       try {
-        const records = await getMedicalRecords(currentUser);
+        const page = await getMedicalRecordsPage(currentUser);
 
         if (
           isActive &&
@@ -187,7 +223,9 @@ export function MedicalRecordsProvider({ children }) {
           setMedicalRecordsState({
             ownerUid: targetUid,
             sessionVersion: targetSessionVersion,
-            records,
+            records: page.records,
+            lastDoc: page.lastDoc,
+            hasMore: Boolean(page.hasMore && page.lastDoc),
           });
           setRefreshNotice('');
         }
@@ -205,6 +243,8 @@ export function MedicalRecordsProvider({ children }) {
             ownerUid: null,
             sessionVersion: null,
             records: [],
+            lastDoc: null,
+            hasMore: false,
           });
           setRecordsError(
             getMedicalRecordErrorMessage(error, DEFAULT_LOAD_ERROR),
@@ -249,10 +289,11 @@ export function MedicalRecordsProvider({ children }) {
     const requestVersion = ++recordsRequestVersionRef.current;
     const startSavedWriteVersion = savedWriteVersionRef.current;
     setRecordsLoading(true);
+    setLoadingMoreRecords(false);
     setRecordsError('');
 
     try {
-      const records = await getMedicalRecords(targetUser);
+      const page = await getMedicalRecordsPage(targetUser);
 
       if (
         isOperationActive(startMountGeneration) &&
@@ -264,7 +305,9 @@ export function MedicalRecordsProvider({ children }) {
         setMedicalRecordsState({
           ownerUid: targetUid,
           sessionVersion: targetSessionVersion,
-          records,
+          records: page.records,
+          lastDoc: page.lastDoc,
+          hasMore: Boolean(page.hasMore && page.lastDoc),
         });
         setRefreshNotice('');
         return true;
@@ -295,6 +338,86 @@ export function MedicalRecordsProvider({ children }) {
       }
     }
   }, [currentUser, authSessionVersion, isOperationActive]);
+
+  const loadMoreRecords = useCallback(async () => {
+    const targetUser = currentUser;
+    const targetUid = targetUser?.uid || null;
+    const targetSessionVersion = authSessionVersion;
+    const startMountGeneration = mountGenerationRef.current;
+
+    if (
+      !targetUser ||
+      !targetUid ||
+      loadingMoreRecords ||
+      !hasMoreRecords ||
+      !isOperationActive(startMountGeneration) ||
+      activeRecordsUidRef.current !== targetUid ||
+      activeRecordsSessionVersionRef.current !== targetSessionVersion
+    ) {
+      return false;
+    }
+
+    const cursorDoc = medicalRecordsState.lastDoc;
+    const requestVersion = ++recordsRequestVersionRef.current;
+    const startSavedWriteVersion = savedWriteVersionRef.current;
+    setLoadingMoreRecords(true);
+    setRecordsError('');
+
+    try {
+      const page = await getMedicalRecordsPage(targetUser, { cursorDoc });
+      if (
+        isOperationActive(startMountGeneration) &&
+        activeRecordsUidRef.current === targetUid &&
+        activeRecordsSessionVersionRef.current === targetSessionVersion &&
+        recordsRequestVersionRef.current === requestVersion &&
+        savedWriteVersionRef.current === startSavedWriteVersion
+      ) {
+        setMedicalRecordsState((prev) =>
+          prev.ownerUid === targetUid &&
+          prev.sessionVersion === targetSessionVersion
+            ? {
+                ownerUid: targetUid,
+                sessionVersion: targetSessionVersion,
+                records: mergeUniqueRecords(prev.records, page.records),
+                lastDoc: page.lastDoc,
+                hasMore: Boolean(page.hasMore && page.lastDoc),
+              }
+            : prev,
+        );
+        return true;
+      }
+      return false;
+    } catch (error) {
+      console.error('Error loading additional medical records:', error);
+      if (
+        isOperationActive(startMountGeneration) &&
+        activeRecordsUidRef.current === targetUid &&
+        activeRecordsSessionVersionRef.current === targetSessionVersion &&
+        recordsRequestVersionRef.current === requestVersion
+      ) {
+        setRecordsError(
+          getMedicalRecordErrorMessage(error, DEFAULT_LOAD_ERROR),
+        );
+      }
+      return false;
+    } finally {
+      if (
+        isOperationActive(startMountGeneration) &&
+        activeRecordsUidRef.current === targetUid &&
+        activeRecordsSessionVersionRef.current === targetSessionVersion &&
+        recordsRequestVersionRef.current === requestVersion
+      ) {
+        setLoadingMoreRecords(false);
+      }
+    }
+  }, [
+    currentUser,
+    authSessionVersion,
+    loadingMoreRecords,
+    hasMoreRecords,
+    medicalRecordsState.lastDoc,
+    isOperationActive,
+  ]);
 
   const clearSaveError = useCallback(() => {
     if (!isMountedRef.current) {
@@ -377,7 +500,7 @@ export function MedicalRecordsProvider({ children }) {
         }
 
         try {
-          const updatedRecords = await getMedicalRecords(targetUser);
+          const updatedPage = await getMedicalRecordsPage(targetUser);
 
           if (!isSameWriteSession()) {
             return { status: SAVE_RECORD_STATUS.STALE };
@@ -394,7 +517,9 @@ export function MedicalRecordsProvider({ children }) {
           setMedicalRecordsState({
             ownerUid: targetUid,
             sessionVersion: targetSessionVersion,
-            records: updatedRecords,
+            records: updatedPage.records,
+            lastDoc: updatedPage.lastDoc,
+            hasMore: Boolean(updatedPage.hasMore && updatedPage.lastDoc),
           });
           setRecordsError('');
           setRefreshNotice('');
@@ -442,22 +567,28 @@ export function MedicalRecordsProvider({ children }) {
     () => ({
       records: visibleMedicalRecords,
       recordsLoading,
+      loadingMoreRecords,
+      hasMoreRecords,
       recordSaving,
       recordsError,
       saveError,
       refreshNotice,
       refreshRecords,
+      loadMoreRecords,
       addRecord,
       clearSaveError,
     }),
     [
       visibleMedicalRecords,
       recordsLoading,
+      loadingMoreRecords,
+      hasMoreRecords,
       recordSaving,
       recordsError,
       saveError,
       refreshNotice,
       refreshRecords,
+      loadMoreRecords,
       addRecord,
       clearSaveError,
     ],

@@ -1,13 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const firebaseMocks = vi.hoisted(() => ({
+  getAppCheckToken: vi.fn(),
+}));
+
+vi.mock('../firebase/firebase', () => ({
+  getAppCheckToken: firebaseMocks.getAppCheckToken,
+}));
+
 import {
   apiRequest,
   registerUnauthorizedHandler,
 } from './apiClient';
 
-describe('apiClient 401 session handling (Phase 5H Task B)', () => {
+describe('apiClient 401 session & App Check handling (Phase 5H / Final Remediation)', () => {
   afterEach(() => {
     registerUnauthorizedHandler(null);
+    firebaseMocks.getAppCheckToken.mockReset();
+    firebaseMocks.getAppCheckToken.mockResolvedValue(null);
     vi.restoreAllMocks();
   });
 
@@ -109,5 +119,93 @@ describe('apiClient 401 session handling (Phase 5H Task B)', () => {
       status: 401,
     });
     expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it('attaches X-Firebase-AppCheck, retries once with forceRefresh on app_check_invalid, and never signs out on App Check errors', async () => {
+    const onUnauthorized = vi.fn();
+    registerUnauthorizedHandler(onUnauthorized);
+    firebaseMocks.getAppCheckToken
+      .mockResolvedValueOnce('stale-ac-tok')
+      .mockResolvedValueOnce('fresh-ac-tok');
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: 'app_check_invalid', message: 'Expired App Check' },
+          }),
+          { status: 401, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ consents: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+
+    const user = {
+      uid: 'pat-ac',
+      getIdToken: vi.fn().mockResolvedValue('tok-ok'),
+    };
+    const res = await apiRequest(user, '/consents/patient');
+    expect(res).toEqual({ consents: [] });
+    expect(firebaseMocks.getAppCheckToken).toHaveBeenNthCalledWith(1, {
+      forceRefresh: false,
+    });
+    expect(firebaseMocks.getAppCheckToken).toHaveBeenNthCalledWith(2, {
+      forceRefresh: true,
+    });
+    expect(fetchSpy.mock.calls[0][1].headers['X-Firebase-AppCheck']).toBe(
+      'stale-ac-tok',
+    );
+    expect(fetchSpy.mock.calls[1][1].headers['X-Firebase-AppCheck']).toBe(
+      'fresh-ac-tok',
+    );
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    // Missing App Check (401 app_check_required) and unavailable (503) must NOT trigger sign-out.
+    firebaseMocks.getAppCheckToken.mockResolvedValueOnce(null);
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { code: 'app_check_required', message: 'App Check required' },
+        }),
+        { status: 401, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    await expect(apiRequest(user, '/consents/patient')).rejects.toMatchObject({
+      status: 401,
+      code: 'app_check_required',
+    });
+
+    firebaseMocks.getAppCheckToken.mockRejectedValueOnce(
+      Object.assign(new Error('App Check failed'), {
+        code: 'app_check_token_failed',
+        status: 401,
+      }),
+    );
+    await expect(apiRequest(user, '/consents/patient')).rejects.toMatchObject({
+      code: 'app_check_token_failed',
+    });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it('invokes unauthorized handler on auth/id-token-revoked from getIdToken', async () => {
+    const onUnauthorized = vi.fn();
+    registerUnauthorizedHandler(onUnauthorized);
+    const user = {
+      uid: 'pat-rev',
+      getIdToken: vi.fn().mockRejectedValue({ code: 'auth/id-token-revoked' }),
+    };
+    await expect(apiRequest(user, '/consents/patient')).rejects.toMatchObject({
+      code: 'auth/id-token-revoked',
+    });
+    expect(onUnauthorized).toHaveBeenCalledWith({
+      uid: 'pat-rev',
+      status: 401,
+      code: 'auth/id-token-revoked',
+    });
   });
 });

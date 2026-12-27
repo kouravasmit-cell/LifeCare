@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { useAuth } from '../../hooks/useAuth';
 import {
@@ -15,13 +15,35 @@ export function DoctorVerificationPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const actionVersionRef = useRef(0);
+  const activeUidRef = useRef(currentUser?.uid || null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    activeUidRef.current = currentUser?.uid || null;
+  }, [currentUser]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      actionVersionRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
+    const reqUid = currentUser?.uid || null;
     async function load() {
       try {
+        setLoading(true);
+        setDoctor(null);
+        setRequest(null);
+        setForm(null);
+        setError('');
+        setNotice('');
         const res = await getMyDoctorProfile(currentUser);
-        if (!active) return;
+        if (!active || !isMountedRef.current || activeUidRef.current !== reqUid) return;
         setDoctor(res.doctor);
         setRequest(res.latestRequest);
         setForm({
@@ -33,9 +55,16 @@ export function DoctorVerificationPage() {
           clinicName: res.doctor.clinicName || '',
         });
       } catch (err) {
-        if (active) setError(err.message);
+        if (active && isMountedRef.current && activeUidRef.current === reqUid) {
+          setDoctor(null);
+          setRequest(null);
+          setForm(null);
+          setError(err.message);
+        }
       } finally {
-        if (active) setLoading(false);
+        if (active && isMountedRef.current && activeUidRef.current === reqUid) {
+          setLoading(false);
+        }
       }
     }
     load();
@@ -46,19 +75,46 @@ export function DoctorVerificationPage() {
 
   async function handleResubmit(event) {
     event.preventDefault();
+    const actionVersion = ++actionVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     setError('');
     setNotice('');
     try {
       setSubmitting(true);
       const res = await resubmitDoctorVerification(currentUser, form);
+      if (
+        !isMountedRef.current ||
+        actionVersionRef.current !== actionVersion ||
+        activeUidRef.current !== reqUid
+      ) {
+        return;
+      }
       setDoctor(res.doctor);
       setRequest((prev) => ({ ...(prev || {}), status: 'pending', reviewNotes: '' }));
       await refreshAuthClaims().catch(() => {});
-      setNotice('Verification request resubmitted for administrator review.');
+      if (
+        isMountedRef.current &&
+        actionVersionRef.current === actionVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setNotice('Verification request resubmitted for administrator review.');
+      }
     } catch (err) {
-      setError(err.message);
+      if (
+        isMountedRef.current &&
+        actionVersionRef.current === actionVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setError(err.message);
+      }
     } finally {
-      setSubmitting(false);
+      if (
+        isMountedRef.current &&
+        actionVersionRef.current === actionVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setSubmitting(false);
+      }
     }
   }
 

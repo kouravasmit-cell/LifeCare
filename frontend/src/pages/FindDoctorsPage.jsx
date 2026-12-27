@@ -19,12 +19,28 @@ function getMaxExpiryDate() {
   return date.toISOString().slice(0, 10);
 }
 
+function mergeUniqueDoctors(existing, incoming) {
+  const seen = new Set(existing.map((doc) => doc.doctorUid));
+  const merged = [...existing];
+  for (const doc of incoming) {
+    if (!seen.has(doc.doctorUid)) {
+      seen.add(doc.doctorUid);
+      merged.push(doc);
+    }
+  }
+  return merged;
+}
+
 export function FindDoctorsPage() {
   const { currentUser } = useAuth();
   const { records } = useMedicalRecords();
 
   const [search, setSearch] = useState('');
+  const [activeSearch, setActiveSearch] = useState('');
   const [doctors, setDoctors] = useState([]);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [selectedDoctor, setSelectedDoctor] = useState(null);
   const [scopeType, setScopeType] = useState('categories');
   const [selectedCategories, setSelectedCategories] = useState([
@@ -37,44 +53,61 @@ export function FindDoctorsPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const searchVersionRef = useRef(0);
+  const grantVersionRef = useRef(0);
+  const activeUidRef = useRef(currentUser?.uid || null);
   const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    activeUidRef.current = currentUser?.uid || null;
+  }, [currentUser]);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
       searchVersionRef.current += 1;
+      grantVersionRef.current += 1;
     };
   }, []);
 
   useEffect(() => {
     let active = true;
     const requestVersion = ++searchVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     async function load() {
       try {
         setError('');
+        setLoadingMore(false);
         const res = await listVerifiedDoctors(currentUser, '');
         if (
           active &&
           isMountedRef.current &&
-          searchVersionRef.current === requestVersion
+          searchVersionRef.current === requestVersion &&
+          activeUidRef.current === reqUid
         ) {
           setDoctors(res.doctors || []);
+          setActiveSearch('');
+          setNextCursor(res.nextCursor || null);
+          setHasMore(Boolean(res.hasMore && res.nextCursor));
         }
       } catch (err) {
         if (
           active &&
           isMountedRef.current &&
-          searchVersionRef.current === requestVersion
+          searchVersionRef.current === requestVersion &&
+          activeUidRef.current === reqUid
         ) {
           setDoctors([]);
+          setNextCursor(null);
+          setHasMore(false);
           setError(err.message);
         }
       } finally {
         if (
           active &&
           isMountedRef.current &&
-          searchVersionRef.current === requestVersion
+          searchVersionRef.current === requestVersion &&
+          activeUidRef.current === reqUid
         ) {
           setLoading(false);
         }
@@ -89,21 +122,81 @@ export function FindDoctorsPage() {
   async function handleSearch(event) {
     event.preventDefault();
     const requestVersion = ++searchVersionRef.current;
+    const reqUid = currentUser?.uid || null;
+    const queryTerm = search;
     setError('');
     try {
       setLoading(true);
-      const res = await listVerifiedDoctors(currentUser, search);
-      if (isMountedRef.current && searchVersionRef.current === requestVersion) {
+      setLoadingMore(false);
+      setNextCursor(null);
+      setHasMore(false);
+      const res = await listVerifiedDoctors(currentUser, queryTerm);
+      if (
+        isMountedRef.current &&
+        searchVersionRef.current === requestVersion &&
+        activeUidRef.current === reqUid
+      ) {
         setDoctors(res.doctors || []);
+        setActiveSearch(queryTerm);
+        setNextCursor(res.nextCursor || null);
+        setHasMore(Boolean(res.hasMore && res.nextCursor));
       }
     } catch (err) {
-      if (isMountedRef.current && searchVersionRef.current === requestVersion) {
+      if (
+        isMountedRef.current &&
+        searchVersionRef.current === requestVersion &&
+        activeUidRef.current === reqUid
+      ) {
         setDoctors([]);
+        setNextCursor(null);
+        setHasMore(false);
         setError(err.message);
       }
     } finally {
-      if (isMountedRef.current && searchVersionRef.current === requestVersion) {
+      if (
+        isMountedRef.current &&
+        searchVersionRef.current === requestVersion &&
+        activeUidRef.current === reqUid
+      ) {
         setLoading(false);
+      }
+    }
+  }
+
+  async function handleLoadMore() {
+    if (!hasMore || !nextCursor || loadingMore) return;
+    const requestVersion = searchVersionRef.current;
+    const reqUid = currentUser?.uid || null;
+    try {
+      setLoadingMore(true);
+      setError('');
+      const res = await listVerifiedDoctors(currentUser, activeSearch, {
+        cursor: nextCursor,
+      });
+      if (
+        isMountedRef.current &&
+        searchVersionRef.current === requestVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setDoctors((prev) => mergeUniqueDoctors(prev, res.doctors || []));
+        setNextCursor(res.nextCursor || null);
+        setHasMore(Boolean(res.hasMore && res.nextCursor));
+      }
+    } catch (err) {
+      if (
+        isMountedRef.current &&
+        searchVersionRef.current === requestVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setError(err.message);
+      }
+    } finally {
+      if (
+        isMountedRef.current &&
+        searchVersionRef.current === requestVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setLoadingMore(false);
       }
     }
   }
@@ -144,26 +237,48 @@ export function FindDoctorsPage() {
     }
 
     const expiresAt = new Date(`${expiryDate}T23:59:59.999Z`).toISOString();
+    const grantVersion = ++grantVersionRef.current;
+    const reqUid = currentUser?.uid || null;
+    const targetDoctor = selectedDoctor;
 
     try {
       setGranting(true);
       await grantConsent(currentUser, {
-        doctorUid: selectedDoctor.doctorUid,
+        doctorUid: targetDoctor.doctorUid,
         scopeType,
         allowedCategories:
           scopeType === 'categories' ? selectedCategories : [],
         allowedRecordIds: scopeType === 'records' ? selectedRecordIds : [],
         expiresAt,
       });
+      if (
+        !isMountedRef.current ||
+        grantVersionRef.current !== grantVersion ||
+        activeUidRef.current !== reqUid
+      ) {
+        return;
+      }
       setNotice(
-        `Consent granted to ${selectedDoctor.fullName} until ${expiryDate}. You can revoke it anytime under My Consents.`,
+        `Consent granted to ${targetDoctor.fullName} until ${expiryDate}. You can revoke it anytime under My Consents.`,
       );
       setSelectedDoctor(null);
       setSelectedRecordIds([]);
     } catch (err) {
-      setError(err.message);
+      if (
+        isMountedRef.current &&
+        grantVersionRef.current === grantVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setError(err.message);
+      }
     } finally {
-      setGranting(false);
+      if (
+        isMountedRef.current &&
+        grantVersionRef.current === grantVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setGranting(false);
+      }
     }
   }
 
@@ -213,7 +328,9 @@ export function FindDoctorsPage() {
           <p className="records-loading">Loading verified doctors...</p>
         ) : doctors.length === 0 ? (
           <p className="records-empty">
-            No verified doctors match your search yet.
+            {hasMore && nextCursor
+              ? 'No matching verified doctors found in this batch. Click Load More Doctors to continue searching.'
+              : 'No verified doctors match your search yet.'}
           </p>
         ) : (
           doctors.map((doctor) => (
@@ -238,6 +355,18 @@ export function FindDoctorsPage() {
           ))
         )}
       </div>
+      {hasMore && nextCursor && (
+        <div className="profile-actions">
+          <button
+            className="records-retry-button"
+            type="button"
+            disabled={loadingMore}
+            onClick={handleLoadMore}
+          >
+            {loadingMore ? 'Loading more...' : 'Load More Doctors'}
+          </button>
+        </div>
+      )}
 
       {selectedDoctor && (
         <form className="record-form" onSubmit={handleGrantSubmit}>

@@ -35,6 +35,16 @@ export function decideDoctorVerification(
   );
 }
 
+export function syncDoctorAuthState(user, doctorUid) {
+  return apiRequest(
+    user,
+    `/admin/doctors/${encodeURIComponent(doctorUid)}/sync-auth`,
+    {
+      method: 'POST',
+    },
+  );
+}
+
 export function listAdminAuditLogs(user, eventType = '', { limit, cursor } = {}) {
   const params = new URLSearchParams();
   if (eventType) {

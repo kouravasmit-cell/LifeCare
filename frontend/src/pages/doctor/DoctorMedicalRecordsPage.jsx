@@ -134,7 +134,14 @@ export function DoctorMedicalRecordsPage() {
                 scopeKey: targetScopeKey,
                 data: {
                   ...res,
-                  records: [...(prev.data?.records || []), ...(res.records || [])],
+                  records: (() => {
+                    const existing = prev.data?.records || [];
+                    const seen = new Set(existing.map((item) => item.id));
+                    return [
+                      ...existing,
+                      ...(res.records || []).filter((item) => !seen.has(item.id)),
+                    ];
+                  })(),
                 },
                 nextCursor: res.nextCursor || null,
                 hasMore: Boolean(res.hasMore && res.nextCursor),

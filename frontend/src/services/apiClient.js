@@ -1,8 +1,18 @@
+import { getAppCheckToken } from '../firebase/firebase';
+
 const INVALID_TOKEN_ERROR_CODES = new Set([
   'auth/invalid-refresh-token',
   'auth/user-token-expired',
+  'auth/id-token-revoked',
   'auth/user-not-found',
   'auth/user-disabled',
+]);
+
+const APP_CHECK_ERROR_CODES = new Set([
+  'app_check_required',
+  'app_check_invalid',
+  'app_check_unavailable',
+  'app_check_token_failed',
 ]);
 
 let unauthorizedHandler = null;
@@ -37,7 +47,11 @@ export function getApiBaseUrl() {
   return '';
 }
 
-export async function apiRequest(user, path, { method = 'GET', body } = {}) {
+export async function apiRequest(
+  user,
+  path,
+  { method = 'GET', body, _retriedAppCheck = false } = {},
+) {
   if (!user || typeof user.getIdToken !== 'function') {
     const error = new Error('Authentication is required.');
     error.code = 'unauthenticated';
@@ -66,9 +80,21 @@ export async function apiRequest(user, path, { method = 'GET', body } = {}) {
     throw tokenError;
   }
 
+  let appCheckToken = null;
+  if (typeof getAppCheckToken === 'function') {
+    // Throw cleanly without signing out the user if App Check token retrieval fails.
+    appCheckToken = await getAppCheckToken({
+      forceRefresh: _retriedAppCheck,
+    });
+  }
+
   const headers = {
     Authorization: `Bearer ${idToken}`,
   };
+
+  if (appCheckToken) {
+    headers['X-Firebase-AppCheck'] = appCheckToken;
+  }
 
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -89,13 +115,31 @@ export async function apiRequest(user, path, { method = 'GET', body } = {}) {
 
   if (!response.ok) {
     const code = payload?.error?.code || 'request_failed';
+
+    // Retry once with a force-refreshed App Check token if the previous one
+    // expired or rotated mid-session.
+    if (
+      response.status === 401 &&
+      code === 'app_check_invalid' &&
+      !_retriedAppCheck &&
+      appCheckToken
+    ) {
+      return apiRequest(user, path, {
+        method,
+        body,
+        _retriedAppCheck: true,
+      });
+    }
+
     const error = new Error(
       payload?.error?.message || 'Unable to complete the request. Please try again.',
     );
     error.status = response.status;
     error.code = code;
     error.correlationId = payload?.error?.correlationId || null;
-    if (response.status === 401) {
+
+    // Never sign out a valid Auth session because of an App Check failure.
+    if (response.status === 401 && !APP_CHECK_ERROR_CODES.has(code)) {
       notifyUnauthorized(requestUid, code);
     }
     throw error;

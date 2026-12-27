@@ -5,6 +5,7 @@ const cors = require('cors');
 
 const { ROLES } = require('./lib/constants');
 const { createCorsOptions } = require('./lib/cors');
+const { logCloudSecurityOverrideWarnings } = require('./lib/env');
 const { HttpError, sendError } = require('./lib/errors');
 const { parseLimit } = require('./lib/validation');
 const { createRequireAppCheck } = require('./middleware/appCheck');
@@ -30,6 +31,7 @@ const {
   decideDoctorVerification,
   listAdminAuditLogs,
   listVerificationRequests,
+  syncDoctorAuthState,
 } = require('./services/adminService');
 const {
   grantConsent,
@@ -62,9 +64,14 @@ function createApiApp(deps) {
     now = () => Date.now(),
     corsEnv = process.env,
     rateLimitStore = null,
-    rateLimits = DEFAULT_RATE_LIMITS,
+    rateLimits = {},
   } = deps;
+  const effectiveRateLimits = {
+    ...DEFAULT_RATE_LIMITS,
+    ...rateLimits,
+  };
   const serviceDeps = { auth, db, FieldValue, Timestamp, now };
+  logCloudSecurityOverrideWarnings(corsEnv);
 
   const app = express();
   app.disable('x-powered-by');
@@ -91,29 +98,89 @@ function createApiApp(deps) {
   const limitDoctorRegister = createRateLimiter({
     store: rateLimitStore,
     bucketName: 'doctor_register',
-    windowMs: rateLimits.DOCTOR_REGISTER.windowMs,
-    maxRequests: rateLimits.DOCTOR_REGISTER.maxRequests,
+    windowMs: effectiveRateLimits.DOCTOR_REGISTER.windowMs,
+    maxRequests: effectiveRateLimits.DOCTOR_REGISTER.maxRequests,
+    env: corsEnv,
+    now,
+  });
+  const limitDoctorSelfRead = createRateLimiter({
+    store: rateLimitStore,
+    bucketName: 'doctor_self_read',
+    windowMs: effectiveRateLimits.DOCTOR_SELF_READ.windowMs,
+    maxRequests: effectiveRateLimits.DOCTOR_SELF_READ.maxRequests,
+    env: corsEnv,
+    now,
+  });
+  const limitDoctorProfileWrite = createRateLimiter({
+    store: rateLimitStore,
+    bucketName: 'doctor_profile_write',
+    windowMs: effectiveRateLimits.DOCTOR_PROFILE_WRITE.windowMs,
+    maxRequests: effectiveRateLimits.DOCTOR_PROFILE_WRITE.maxRequests,
+    env: corsEnv,
+    now,
+  });
+  const limitDirectoryRead = createRateLimiter({
+    store: rateLimitStore,
+    bucketName: 'directory_read',
+    windowMs: effectiveRateLimits.DIRECTORY_READ.windowMs,
+    maxRequests: effectiveRateLimits.DIRECTORY_READ.maxRequests,
+    env: corsEnv,
     now,
   });
   const limitConsentWrite = createRateLimiter({
     store: rateLimitStore,
     bucketName: 'consent_write',
-    windowMs: rateLimits.CONSENT_WRITE.windowMs,
-    maxRequests: rateLimits.CONSENT_WRITE.maxRequests,
+    windowMs: effectiveRateLimits.CONSENT_WRITE.windowMs,
+    maxRequests: effectiveRateLimits.CONSENT_WRITE.maxRequests,
+    env: corsEnv,
+    now,
+  });
+  const limitConsentRevoke = createRateLimiter({
+    store: rateLimitStore,
+    bucketName: 'consent_revoke',
+    windowMs: effectiveRateLimits.CONSENT_REVOKE.windowMs,
+    maxRequests: effectiveRateLimits.CONSENT_REVOKE.maxRequests,
+    env: corsEnv,
+    now,
+  });
+  const limitConsentRead = createRateLimiter({
+    store: rateLimitStore,
+    bucketName: 'consent_read',
+    windowMs: effectiveRateLimits.CONSENT_READ.windowMs,
+    maxRequests: effectiveRateLimits.CONSENT_READ.maxRequests,
+    env: corsEnv,
     now,
   });
   const limitRecordRead = createRateLimiter({
     store: rateLimitStore,
     bucketName: 'record_read',
-    windowMs: rateLimits.RECORD_READ.windowMs,
-    maxRequests: rateLimits.RECORD_READ.maxRequests,
+    windowMs: effectiveRateLimits.RECORD_READ.windowMs,
+    maxRequests: effectiveRateLimits.RECORD_READ.maxRequests,
+    env: corsEnv,
+    now,
+  });
+  const limitAuditRead = createRateLimiter({
+    store: rateLimitStore,
+    bucketName: 'audit_read',
+    windowMs: effectiveRateLimits.AUDIT_READ.windowMs,
+    maxRequests: effectiveRateLimits.AUDIT_READ.maxRequests,
+    env: corsEnv,
+    now,
+  });
+  const limitAdminRead = createRateLimiter({
+    store: rateLimitStore,
+    bucketName: 'admin_read',
+    windowMs: effectiveRateLimits.ADMIN_READ.windowMs,
+    maxRequests: effectiveRateLimits.ADMIN_READ.maxRequests,
+    env: corsEnv,
     now,
   });
   const limitAdminAction = createRateLimiter({
     store: rateLimitStore,
     bucketName: 'admin_action',
-    windowMs: rateLimits.ADMIN_ACTION.windowMs,
-    maxRequests: rateLimits.ADMIN_ACTION.maxRequests,
+    windowMs: effectiveRateLimits.ADMIN_ACTION.windowMs,
+    maxRequests: effectiveRateLimits.ADMIN_ACTION.maxRequests,
+    env: corsEnv,
     now,
   });
 
@@ -134,7 +201,7 @@ function createApiApp(deps) {
         req.body,
         req.correlationId,
       );
-      res.status(201).json(data);
+      res.status(data.repaired ? 200 : 201).json(data);
     } catch (error) {
       next(error);
     }
@@ -144,11 +211,17 @@ function createApiApp(deps) {
     '/doctors/verified',
     requireAuth,
     requireRole(ROLES.PATIENT),
+    limitDirectoryRead,
     async (req, res, next) => {
       try {
         const limit = parseLimit(req.query.limit, 50, 100);
         const search = optionalStringQuery(req.query.search, 'Search') || '';
-        const data = await listVerifiedDoctors(serviceDeps, { search, limit });
+        const cursor = optionalStringQuery(req.query.cursor, 'Cursor');
+        const data = await listVerifiedDoctors(serviceDeps, {
+          search,
+          limit,
+          cursor,
+        });
         res.json(data);
       } catch (error) {
         next(error);
@@ -160,6 +233,7 @@ function createApiApp(deps) {
     '/doctors/me',
     requireAuth,
     requireRole(ROLES.DOCTOR),
+    limitDoctorSelfRead,
     async (req, res, next) => {
       try {
         const data = await getMyDoctorProfile(serviceDeps, req.user);
@@ -173,7 +247,9 @@ function createApiApp(deps) {
   app.patch(
     '/doctors/me',
     requireAuth,
+    requireEmailVerified,
     requireRole(ROLES.DOCTOR),
+    limitDoctorProfileWrite,
     async (req, res, next) => {
       try {
         const data = await updateMyDoctorProfile(
@@ -235,6 +311,7 @@ function createApiApp(deps) {
     '/consents/patient',
     requireAuth,
     requireRole(ROLES.PATIENT),
+    limitConsentRead,
     async (req, res, next) => {
       try {
         const limit = parseLimit(req.query.limit, 50, 100);
@@ -254,7 +331,7 @@ function createApiApp(deps) {
     '/consents/:consentId/revoke',
     requireAuth,
     requireRole(ROLES.PATIENT),
-    limitConsentWrite,
+    limitConsentRevoke,
     async (req, res, next) => {
       try {
         const data = await revokeConsent(
@@ -329,6 +406,7 @@ function createApiApp(deps) {
     '/audit/me',
     requireAuth,
     requireRole(ROLES.PATIENT, ROLES.DOCTOR),
+    limitAuditRead,
     async (req, res, next) => {
       try {
         const limit = parseLimit(req.query.limit, 50, 100);
@@ -350,7 +428,7 @@ function createApiApp(deps) {
     requireAuth,
     requireEmailVerified,
     requireActiveAdmin,
-    limitAdminAction,
+    limitAdminRead,
     async (req, res, next) => {
       try {
         const limit = parseLimit(req.query.limit, 50, 100);
@@ -392,12 +470,33 @@ function createApiApp(deps) {
     },
   );
 
+  app.post(
+    '/admin/doctors/:doctorUid/sync-auth',
+    requireAuth,
+    requireEmailVerified,
+    requireActiveAdmin,
+    limitAdminAction,
+    async (req, res, next) => {
+      try {
+        const data = await syncDoctorAuthState(
+          serviceDeps,
+          req.user,
+          req.params.doctorUid,
+          req.correlationId,
+        );
+        res.json(data);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
   app.get(
     '/admin/audit-logs',
     requireAuth,
     requireEmailVerified,
     requireActiveAdmin,
-    limitAdminAction,
+    limitAdminRead,
     async (req, res, next) => {
       try {
         const limit = parseLimit(req.query.limit, 50, 100);

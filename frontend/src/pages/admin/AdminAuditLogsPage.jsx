@@ -13,10 +13,25 @@ export function AdminAuditLogsPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const requestVersionRef = useRef(0);
+  const activeUidRef = useRef(currentUser?.uid || null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    activeUidRef.current = currentUser?.uid || null;
+  }, [currentUser]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      requestVersionRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
     const version = ++requestVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     async function load() {
       try {
         setLoading(true);
@@ -26,20 +41,35 @@ export function AdminAuditLogsPage() {
         setNextCursor(null);
         setHasMore(false);
         const res = await listAdminAuditLogs(currentUser, eventType);
-        if (active && requestVersionRef.current === version) {
+        if (
+          active &&
+          isMountedRef.current &&
+          requestVersionRef.current === version &&
+          activeUidRef.current === reqUid
+        ) {
           setLogs(res.logs || []);
           setNextCursor(res.nextCursor || null);
           setHasMore(Boolean(res.hasMore && res.nextCursor));
         }
       } catch (err) {
-        if (active && requestVersionRef.current === version) {
+        if (
+          active &&
+          isMountedRef.current &&
+          requestVersionRef.current === version &&
+          activeUidRef.current === reqUid
+        ) {
           setLogs([]);
           setNextCursor(null);
           setHasMore(false);
           setError(err.message);
         }
       } finally {
-        if (active && requestVersionRef.current === version) {
+        if (
+          active &&
+          isMountedRef.current &&
+          requestVersionRef.current === version &&
+          activeUidRef.current === reqUid
+        ) {
           setLoading(false);
         }
       }
@@ -53,23 +83,39 @@ export function AdminAuditLogsPage() {
   async function handleLoadMore() {
     if (!hasMore || !nextCursor || loadingMore) return;
     const version = ++requestVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     try {
       setLoadingMore(true);
       setError('');
       const res = await listAdminAuditLogs(currentUser, eventType, {
         cursor: nextCursor,
       });
-      if (requestVersionRef.current === version) {
-        setLogs((prev) => [...prev, ...(res.logs || [])]);
+      if (
+        isMountedRef.current &&
+        requestVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
+        setLogs((prev) => {
+          const seen = new Set(prev.map((item) => item.eventId));
+          return [...prev, ...(res.logs || []).filter((item) => !seen.has(item.eventId))];
+        });
         setNextCursor(res.nextCursor || null);
         setHasMore(Boolean(res.hasMore && res.nextCursor));
       }
     } catch (err) {
-      if (requestVersionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        requestVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setError(err.message);
       }
     } finally {
-      if (requestVersionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        requestVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setLoadingMore(false);
       }
     }
@@ -109,6 +155,8 @@ export function AdminAuditLogsPage() {
           <option value="ADMIN_ROLLBACK_INITIATED">ADMIN_ROLLBACK_INITIATED</option>
           <option value="ADMIN_ROLLBACK_COMPLETED">ADMIN_ROLLBACK_COMPLETED</option>
           <option value="ADMIN_ROLLBACK_FAILED">ADMIN_ROLLBACK_FAILED</option>
+          <option value="AUTH_CLAIM_SYNC_FAILED">AUTH_CLAIM_SYNC_FAILED</option>
+          <option value="AUTH_CLAIM_SYNC_RECOVERED">AUTH_CLAIM_SYNC_RECOVERED</option>
         </select>
       </div>
 

@@ -26,8 +26,11 @@ function MedicalRecords({
   records,
   onAddRecord,
   onRefresh,
+  onLoadMore,
   onClearSaveError,
   recordsLoading = false,
+  loadingMoreRecords = false,
+  hasMoreRecords = false,
   recordSaving = false,
   recordsError = '',
   saveError = '',
@@ -331,6 +334,18 @@ function MedicalRecords({
           ))
         )}
       </div>
+      {hasMoreRecords && typeof onLoadMore === 'function' && (
+        <div className="profile-actions">
+          <button
+            className="records-retry-button"
+            type="button"
+            disabled={loadingMoreRecords || recordsLoading || recordSaving}
+            onClick={onLoadMore}
+          >
+            {loadingMoreRecords ? 'Loading more...' : 'Load More Records'}
+          </button>
+        </div>
+      )}
     </section>
   );
 }

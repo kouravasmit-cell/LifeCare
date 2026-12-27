@@ -12,7 +12,12 @@ export function DoctorAccessHistoryPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const versionRef = useRef(0);
+  const activeUidRef = useRef(currentUser?.uid || null);
   const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    activeUidRef.current = currentUser?.uid || null;
+  }, [currentUser]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -25,22 +30,45 @@ export function DoctorAccessHistoryPage() {
   useEffect(() => {
     let active = true;
     const version = ++versionRef.current;
+    const reqUid = currentUser?.uid || null;
     async function load() {
       try {
         setLoading(true);
+        setLoadingMore(false);
         setError('');
+        setLogs([]);
+        setNextCursor(null);
+        setHasMore(false);
         const res = await listMyAuditLogs(currentUser, 50);
-        if (active && isMountedRef.current && versionRef.current === version) {
+        if (
+          active &&
+          isMountedRef.current &&
+          versionRef.current === version &&
+          activeUidRef.current === reqUid
+        ) {
           setLogs(res.logs || []);
           setNextCursor(res.nextCursor || null);
           setHasMore(Boolean(res.hasMore && res.nextCursor));
         }
       } catch (err) {
-        if (active && isMountedRef.current && versionRef.current === version) {
+        if (
+          active &&
+          isMountedRef.current &&
+          versionRef.current === version &&
+          activeUidRef.current === reqUid
+        ) {
+          setLogs([]);
+          setNextCursor(null);
+          setHasMore(false);
           setError(err.message);
         }
       } finally {
-        if (active && isMountedRef.current && versionRef.current === version) {
+        if (
+          active &&
+          isMountedRef.current &&
+          versionRef.current === version &&
+          activeUidRef.current === reqUid
+        ) {
           setLoading(false);
         }
       }
@@ -54,21 +82,37 @@ export function DoctorAccessHistoryPage() {
   async function handleLoadMore() {
     if (!hasMore || !nextCursor || loadingMore) return;
     const version = ++versionRef.current;
+    const reqUid = currentUser?.uid || null;
     try {
       setLoadingMore(true);
       setError('');
       const res = await listMyAuditLogs(currentUser, 50, nextCursor);
-      if (isMountedRef.current && versionRef.current === version) {
-        setLogs((prev) => [...prev, ...(res.logs || [])]);
+      if (
+        isMountedRef.current &&
+        versionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
+        setLogs((prev) => {
+          const seen = new Set(prev.map((item) => item.eventId));
+          return [...prev, ...(res.logs || []).filter((item) => !seen.has(item.eventId))];
+        });
         setNextCursor(res.nextCursor || null);
         setHasMore(Boolean(res.hasMore && res.nextCursor));
       }
     } catch (err) {
-      if (isMountedRef.current && versionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        versionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setError(err.message);
       }
     } finally {
-      if (isMountedRef.current && versionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        versionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setLoadingMore(false);
       }
     }

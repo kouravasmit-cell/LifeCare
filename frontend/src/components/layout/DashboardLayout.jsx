@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 
 import { useAuth } from '../../hooks/useAuth';
+import { EmailVerificationBanner } from '../auth/EmailVerificationBanner';
 
 const DASHBOARD_NAV_ITEMS = [
   { to: '/dashboard', label: 'Overview', icon: '⌂', end: true },
@@ -100,6 +101,7 @@ export function DashboardLayout() {
         )}
 
         <div className="dashboard-content">
+          <EmailVerificationBanner />
           <Outlet context={{ userName }} />
         </div>
         <footer className="dashboard-footer">

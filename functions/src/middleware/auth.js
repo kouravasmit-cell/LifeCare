@@ -1,7 +1,7 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const { isLocalDevEnvironment } = require('../lib/cors');
+const { isEmailVerificationRequired } = require('../lib/env');
 const { HttpError } = require('../lib/errors');
 const { ADMIN_STATUSES, COLLECTIONS, ROLES } = require('../lib/constants');
 
@@ -145,18 +145,6 @@ function createRequireActiveAdmin(db) {
       );
     }
   };
-}
-
-function isEmailVerificationRequired(env = process.env) {
-  if (env.REQUIRE_EMAIL_VERIFICATION === 'true') {
-    return true;
-  }
-  if (env.REQUIRE_EMAIL_VERIFICATION === 'false') {
-    return false;
-  }
-  // Fail closed in production by default; stay non-blocking only in local
-  // emulator/dev/test runs unless explicitly enabled.
-  return !isLocalDevEnvironment(env);
 }
 
 function createRequireEmailVerified(env = process.env) {

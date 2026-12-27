@@ -39,10 +39,16 @@ export function resubmitDoctorVerification(user, profileData) {
   });
 }
 
-export function listVerifiedDoctors(user, search = '') {
+export function listVerifiedDoctors(user, search = '', { limit, cursor } = {}) {
   const params = new URLSearchParams();
   if (search.trim()) {
     params.set('search', search.trim());
+  }
+  if (limit) {
+    params.set('limit', String(limit));
+  }
+  if (cursor) {
+    params.set('cursor', cursor);
   }
   const qs = params.toString();
   return apiRequest(user, `/doctors/verified${qs ? `?${qs}` : ''}`);

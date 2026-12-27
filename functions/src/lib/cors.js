@@ -1,5 +1,6 @@
 'use strict';
 
+const { isLocalCorsAllowed, isLocalDevEnvironment } = require('./env');
 const { HttpError } = require('./errors');
 
 const LOCAL_DEV_ORIGINS = Object.freeze([
@@ -54,16 +55,8 @@ function parseAllowedOrigins(rawValue, options = {}) {
   return [...origins];
 }
 
-function isLocalDevEnvironment(env = process.env) {
-  return (
-    env.FUNCTIONS_EMULATOR === 'true' ||
-    env.NODE_ENV === 'development' ||
-    env.NODE_ENV === 'test'
-  );
-}
-
 function resolveAllowedOrigins(env = process.env) {
-  const isLocal = isLocalDevEnvironment(env);
+  const isLocal = isLocalCorsAllowed(env);
   const configured = parseAllowedOrigins(env.ALLOWED_ORIGINS, {
     requireHttps: !isLocal,
   });
@@ -74,7 +67,7 @@ function resolveAllowedOrigins(env = process.env) {
 }
 
 function createCorsOptions(env = process.env) {
-  const requireHttps = !isLocalDevEnvironment(env);
+  const requireHttps = !isLocalCorsAllowed(env);
   const allowedOriginSet = new Set(resolveAllowedOrigins(env));
   return {
     origin(requestOrigin, callback) {

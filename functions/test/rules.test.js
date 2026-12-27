@@ -337,6 +337,10 @@ describe('LifeCare Firestore Security Rules (Emulator)', () => {
         updateDoc(doc(db, 'admins', 'admin-1'), { status: 'active' }),
       );
       await assertFails(deleteDoc(doc(db, 'admins', 'admin-1')));
+      await assertFails(getDoc(doc(db, 'rateLimits', 'bucket-1')));
+      await assertFails(
+        setDoc(doc(db, 'rateLimits', 'bucket-1'), { count: 0 }),
+      );
     }
   });
 
@@ -412,6 +416,16 @@ describe('LifeCare Firestore Security Rules (Emulator)', () => {
     );
     await assertSucceeds(
       setDoc(doc(patDb, 'medicalRecords', 'rec-strict-ok'), base),
+    );
+    await assertFails(
+      updateDoc(doc(patDb, 'users', 'pat-a'), { fullName: '   \t  ' }),
+    );
+    const newPatDb = testEnv.authenticatedContext('pat-ws-new').firestore();
+    await assertFails(
+      setDoc(doc(newPatDb, 'users', 'pat-ws-new'), {
+        patientId: 'LC-pat-ws-new',
+        fullName: '   \t  ',
+      }),
     );
   });
 

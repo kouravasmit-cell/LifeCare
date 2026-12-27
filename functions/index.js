@@ -11,19 +11,28 @@ const {
 } = require('firebase-admin/firestore');
 
 const { createApiApp } = require('./src/app');
+const { createFirestoreRateLimitStore } = require('./src/middleware/rateLimit');
 
 if (getApps().length === 0) {
   initializeApp();
 }
 
+const db = getFirestore();
+
 const app = createApiApp({
   appCheck: getAppCheck(),
   auth: getAuth(),
-  db: getFirestore(),
+  db,
   FieldValue,
   Timestamp,
-  // Distributed edge rate limiting (Cloud Armor / API Gateway / Redis store)
-  // must be configured before production launch; do not use an in-memory map here.
+  // Shared transactional Firestore rate-limit store across maxInstances > 1.
+  // Enable a Firestore TTL policy on `rateLimits.expireAt` in GCP Console and
+  // add Cloud Armor / API Gateway edge limiting before high-volume launch.
+  rateLimitStore: createFirestoreRateLimitStore({
+    db,
+    FieldValue,
+    Timestamp,
+  }),
 });
 
 exports.api = onRequest(

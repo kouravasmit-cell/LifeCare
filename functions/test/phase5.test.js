@@ -6,7 +6,18 @@ const http = require('node:http');
 
 const { createApiApp } = require('../src/app');
 const { resolveAllowedOrigins, normalizeOrigin } = require('../src/lib/cors');
-const { createInMemoryRateLimitStore } = require('../src/middleware/rateLimit');
+const {
+  isAppCheckRequired,
+  isEmailVerificationRequired,
+  isHostedCloudEnvironment,
+  logCloudSecurityOverrideWarnings,
+} = require('../src/lib/env');
+const {
+  createFirestoreRateLimitStore,
+  createInMemoryRateLimitStore,
+  createRateLimiter,
+  hashRateLimitKey,
+} = require('../src/middleware/rateLimit');
 const {
   AdminOperationError,
   parseArgs,
@@ -25,6 +36,9 @@ class FakeTimestamp {
   }
   static fromDate(date) {
     return new FakeTimestamp(date.getTime());
+  }
+  static fromMillis(ms) {
+    return new FakeTimestamp(ms);
   }
   toDate() {
     return new Date(this._ms);
@@ -1854,6 +1868,7 @@ describe('Phase 5H Tasks E, F & I — Rate Limiting, App Check & HTTPS-Only Prod
       DOCTOR_REGISTER: { windowMs: 10_000, maxRequests: 2 },
       CONSENT_WRITE: { windowMs: 10_000, maxRequests: 2 },
       RECORD_READ: { windowMs: 10_000, maxRequests: 2 },
+      ADMIN_READ: { windowMs: 10_000, maxRequests: 2 },
       ADMIN_ACTION: { windowMs: 10_000, maxRequests: 2 },
     };
     env.addToken('tok-adm', {
@@ -1997,5 +2012,1255 @@ describe('Phase 5H Tasks E, F & I — Rate Limiting, App Check & HTTPS-Only Prod
     const devOrigins = resolveAllowedOrigins({ FUNCTIONS_EMULATOR: 'true' });
     assert.equal(devOrigins.includes('http://localhost:5173'), true);
     assert.equal(devOrigins.includes('http://127.0.0.1:5173'), true);
+  });
+});
+
+describe('Phase 5 Final Remediation — Distributed Rate Limit, Doctor Verification, Pagination & Reliability', () => {
+  it('TASK B: Firestore rate-limit store hashes keys, shares state across instances, enforces 429 on all 5 added routes, and fails closed', async () => {
+    const env = createFakeEnv();
+    const sharedStore = createFirestoreRateLimitStore({
+      db: env.db,
+      FieldValue: env.FieldValue,
+      Timestamp: env.Timestamp,
+    });
+    assert.equal(sharedStore.distributed, true);
+
+    env.rateLimitStore = sharedStore;
+    env.rateLimits = {
+      DOCTOR_REGISTER: { windowMs: 60_000, maxRequests: 1 },
+      DOCTOR_SELF_READ: { windowMs: 60_000, maxRequests: 1 },
+      DOCTOR_PROFILE_WRITE: { windowMs: 60_000, maxRequests: 1 },
+      DIRECTORY_READ: { windowMs: 60_000, maxRequests: 1 },
+      CONSENT_WRITE: { windowMs: 60_000, maxRequests: 1 },
+      CONSENT_READ: { windowMs: 60_000, maxRequests: 1 },
+      RECORD_READ: { windowMs: 60_000, maxRequests: 1 },
+      AUDIT_READ: { windowMs: 60_000, maxRequests: 1 },
+      ADMIN_ACTION: { windowMs: 60_000, maxRequests: 1 },
+    };
+
+    env.addToken('tok-pat', { uid: 'pat-rl', email: 'patrl@lifecare.test', claims: { email_verified: true } });
+    env.addToken('tok-doc', {
+      uid: 'doc-rl',
+      email: 'docrl@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.VERIFIED, email_verified: true },
+    });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-rl', {
+      uid: 'doc-rl',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.VERIFIED,
+      fullName: 'Dr. RL',
+      phoneNumber: '+1-555-0100',
+      specialization: 'GP',
+      clinicName: 'Clinic',
+    });
+
+    const api = await startServer(env);
+    try {
+      for (const [method, path, token, body] of [
+        ['GET', '/doctors/verified', 'tok-pat'],
+        ['GET', '/doctors/me', 'tok-doc'],
+        ['PATCH', '/doctors/me', 'tok-doc', { clinicName: 'New Clinic' }],
+        ['GET', '/consents/patient', 'tok-pat'],
+        ['GET', '/audit/me', 'tok-pat'],
+      ]) {
+        const first = await api.request(method, path, { token, body });
+        assert.equal(first.status, 200, `Expected first ${method} ${path} to succeed`);
+        const second = await api.request(method, path, { token, body });
+        assert.equal(second.status, 429, `Expected second ${method} ${path} to return 429`);
+        assert.ok(Number(second.headers.get('retry-after')) >= 1);
+      }
+
+      // Raw UID must NOT be used as the Firestore rateLimits doc ID.
+      const hashedId = hashRateLimitKey('directory_read:pat-rl');
+      const bucket = env.getDoc('rateLimits', hashedId);
+      assert.ok(bucket, 'Expected hashed rateLimits bucket doc');
+      assert.equal(env.getDoc('rateLimits', 'directory_read:pat-rl'), undefined);
+      assert.equal(typeof bucket.expireAt?.toMillis, 'function');
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('TASK C: enforces email verification on PATCH /doctors/me, blocks rejected/suspended profile edits, and allows unverified consent revoke', async () => {
+    const env = createFakeEnv();
+    env.corsEnv = { NODE_ENV: 'production', REQUIRE_APP_CHECK: 'false' };
+    env.addToken('tok-doc-unver', {
+      uid: 'doc-v1',
+      email: 'v1@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.VERIFIED, email_verified: false },
+    });
+    env.addToken('tok-doc-rej', {
+      uid: 'doc-rej',
+      email: 'rej@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.REJECTED, email_verified: true },
+    });
+    env.addToken('tok-doc-sus', {
+      uid: 'doc-sus',
+      email: 'sus@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.SUSPENDED, email_verified: true },
+    });
+    env.addToken('tok-doc-ok', {
+      uid: 'doc-ok',
+      email: 'ok@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.VERIFIED, email_verified: true },
+    });
+    env.addToken('tok-pat-unver', {
+      uid: 'pat-unver',
+      email: 'pu@lifecare.test',
+      claims: { email_verified: false },
+    });
+    for (const [id, status] of [
+      ['doc-v1', DOCTOR_STATUSES.VERIFIED],
+      ['doc-rej', DOCTOR_STATUSES.REJECTED],
+      ['doc-sus', DOCTOR_STATUSES.SUSPENDED],
+      ['doc-ok', DOCTOR_STATUSES.VERIFIED],
+    ]) {
+      env.seedDoc(COLLECTIONS.DOCTORS, id, {
+        uid: id,
+        role: ROLES.DOCTOR,
+        status,
+        fullName: `Dr. ${id}`,
+        phoneNumber: '+1-555-0100',
+        specialization: 'GP',
+        clinicName: 'Clinic',
+      });
+    }
+    env.seedDoc(COLLECTIONS.PATIENT_CONSENTS, 'con-pu', {
+      consentId: 'con-pu',
+      patientUid: 'pat-unver',
+      doctorUid: 'doc-ok',
+      status: 'active',
+      createdAt: new FakeTimestamp(env.now()),
+      expiresAt: new FakeTimestamp(env.now() + 86_400_000),
+      revokedAt: null,
+    });
+
+    const api = await startServer(env);
+    try {
+      const unver = await api.request('PATCH', '/doctors/me', {
+        token: 'tok-doc-unver',
+        body: { clinicName: 'Sneaky Edit' },
+      });
+      assert.equal(unver.status, 403);
+      assert.equal(unver.json.error.code, 'email_not_verified');
+
+      for (const tok of ['tok-doc-rej', 'tok-doc-sus']) {
+        const res = await api.request('PATCH', '/doctors/me', {
+          token: tok,
+          body: { clinicName: 'Blocked Edit' },
+        });
+        assert.equal(res.status, 403);
+        assert.equal(res.json.error.code, 'profile_update_forbidden');
+      }
+
+      const ok = await api.request('PATCH', '/doctors/me', {
+        token: 'tok-doc-ok',
+        body: { clinicName: 'Updated Clinic' },
+      });
+      assert.equal(ok.status, 200);
+      assert.equal(env.getDoc(COLLECTIONS.DOCTOR_DIRECTORY, 'doc-ok').clinicName, 'Updated Clinic');
+
+      const rev = await api.request('POST', '/consents/con-pu/revoke', {
+        token: 'tok-pat-unver',
+      });
+      assert.equal(rev.status, 200);
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('TASK D: avoids empty intermediate pages on listAuthorizedPatients, orders records-scope globally across pages, and paginates verified doctors', async () => {
+    const env = createFakeEnv();
+    env.addToken('tok-doc', {
+      uid: 'doc-p',
+      email: 'dp@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.VERIFIED },
+    });
+    env.addToken('tok-pat', { uid: 'pat-p', email: 'pp@lifecare.test' });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-p', {
+      uid: 'doc-p',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.VERIFIED,
+      fullName: 'Dr. Pag',
+    });
+    env.seedDoc(COLLECTIONS.USERS, 'pat-p', { patientId: 'LC-pat-p', fullName: 'Pat P' });
+
+    // Seed 3 newer expired active-status consents + 1 missing-patient consent ahead of 2 valid ones.
+    for (let i = 1; i <= 3; i += 1) {
+      env.seedDoc(COLLECTIONS.PATIENT_CONSENTS, `con-exp-${i}`, {
+        consentId: `con-exp-${i}`,
+        patientUid: 'pat-p',
+        doctorUid: 'doc-p',
+        scopeType: 'categories',
+        allowedCategories: ['Other'],
+        status: 'active',
+        createdAt: new FakeTimestamp(env.now() + (100 - i) * 1000),
+        expiresAt: new FakeTimestamp(env.now() - 1000),
+        revokedAt: null,
+      });
+    }
+    env.seedDoc(COLLECTIONS.PATIENT_CONSENTS, 'con-missing-pat', {
+      consentId: 'con-missing-pat',
+      patientUid: 'ghost-uid',
+      doctorUid: 'doc-p',
+      scopeType: 'categories',
+      allowedCategories: ['Other'],
+      status: 'active',
+      createdAt: new FakeTimestamp(env.now() + 90_000),
+      expiresAt: new FakeTimestamp(env.now() + 86_400_000),
+      revokedAt: null,
+    });
+    env.seedDoc(COLLECTIONS.PATIENT_CONSENTS, 'con-valid-1', {
+      consentId: 'con-valid-1',
+      patientUid: 'pat-p',
+      doctorUid: 'doc-p',
+      scopeType: 'categories',
+      allowedCategories: ['Other'],
+      status: 'active',
+      createdAt: new FakeTimestamp(env.now() + 50_000),
+      expiresAt: new FakeTimestamp(env.now() + 86_400_000),
+      revokedAt: null,
+    });
+    env.seedDoc(COLLECTIONS.PATIENT_CONSENTS, 'con-valid-2', {
+      consentId: 'con-valid-2',
+      patientUid: 'pat-p',
+      doctorUid: 'doc-p',
+      scopeType: 'categories',
+      allowedCategories: ['Other'],
+      status: 'active',
+      createdAt: new FakeTimestamp(env.now() + 40_000),
+      expiresAt: new FakeTimestamp(env.now() + 86_400_000),
+      revokedAt: null,
+    });
+
+    // Unsorted allowedRecordIds order for global createdAt desc test.
+    env.seedDoc(COLLECTIONS.MEDICAL_RECORDS, 'r-old', {
+      patientUid: 'pat-p',
+      title: 'Old',
+      category: 'Other',
+      createdAt: new FakeTimestamp(Date.parse('2026-01-01T00:00:00Z')),
+    });
+    env.seedDoc(COLLECTIONS.MEDICAL_RECORDS, 'r-mid', {
+      patientUid: 'pat-p',
+      title: 'Mid',
+      category: 'Other',
+      createdAt: new FakeTimestamp(Date.parse('2026-06-01T00:00:00Z')),
+    });
+    env.seedDoc(COLLECTIONS.MEDICAL_RECORDS, 'r-new', {
+      patientUid: 'pat-p',
+      title: 'New',
+      category: 'Other',
+      createdAt: new FakeTimestamp(Date.parse('2026-12-01T00:00:00Z')),
+    });
+    env.seedDoc(COLLECTIONS.PATIENT_CONSENTS, 'con-rec-sort', {
+      consentId: 'con-rec-sort',
+      patientUid: 'pat-p',
+      doctorUid: 'doc-p',
+      scopeType: 'records',
+      allowedCategories: [],
+      allowedRecordIds: ['r-old', 'r-new', 'r-mid'],
+      status: 'active',
+      createdAt: new FakeTimestamp(env.now()),
+      expiresAt: new FakeTimestamp(env.now() + 86_400_000),
+      revokedAt: null,
+    });
+
+    env.seedDoc(COLLECTIONS.DOCTOR_DIRECTORY, 'dd-1', { doctorUid: 'dd-1', fullName: 'Dr. Alice', specialization: 'General', clinicName: 'A', status: 'verified' });
+    env.seedDoc(COLLECTIONS.DOCTOR_DIRECTORY, 'dd-2', { doctorUid: 'dd-2', fullName: 'Dr. Bob', specialization: 'Cardiology', clinicName: 'B', status: 'verified' });
+    env.seedDoc(COLLECTIONS.DOCTOR_DIRECTORY, 'dd-3', { doctorUid: 'dd-3', fullName: 'Dr. Cara', specialization: 'Cardiology', clinicName: 'C', status: 'verified' });
+
+    const api = await startServer(env);
+    try {
+      // Must skip expired/missing consents instead of returning an empty page with hasMore=true.
+      const p1 = await api.request('GET', '/doctor/patients?limit=1', { token: 'tok-doc' });
+      assert.equal(p1.status, 200);
+      assert.deepEqual(p1.json.patients.map((p) => p.consentId), ['con-valid-1']);
+      assert.equal(p1.json.hasMore, true);
+
+      const p2 = await api.request(`GET`, `/doctor/patients?limit=1&cursor=${p1.json.nextCursor}`, { token: 'tok-doc' });
+      assert.equal(p2.status, 200);
+      assert.deepEqual(p2.json.patients.map((p) => p.consentId), ['con-valid-2']);
+      assert.equal(p2.json.hasMore, true);
+
+      // records-scope globally sorted newest-first across pages.
+      const rs1 = await api.request('GET', '/doctor/patients/pat-p/records?consentId=con-rec-sort&limit=2', { token: 'tok-doc' });
+      assert.equal(rs1.status, 200);
+      assert.deepEqual(rs1.json.records.map((r) => r.id), ['r-new', 'r-mid']);
+      assert.equal(rs1.json.hasMore, true);
+
+      const rs2 = await api.request(`GET`, `/doctor/patients/pat-p/records?consentId=con-rec-sort&limit=2&cursor=${rs1.json.nextCursor}`, { token: 'tok-doc' });
+      assert.equal(rs2.status, 200);
+      assert.deepEqual(rs2.json.records.map((r) => r.id), ['r-old']);
+      assert.equal(rs2.json.hasMore, false);
+
+      // Verified doctor directory search + cursor pagination.
+      const d1 = await api.request('GET', '/doctors/verified?search=Cardiology&limit=1', { token: 'tok-pat' });
+      assert.equal(d1.status, 200);
+      assert.deepEqual(d1.json.doctors.map((d) => d.doctorUid), ['dd-2']);
+      assert.equal(d1.json.hasMore, true);
+
+      const d2 = await api.request(`GET`, `/doctors/verified?search=Cardiology&limit=1&cursor=${d1.json.nextCursor}`, { token: 'tok-pat' });
+      assert.equal(d2.status, 200);
+      assert.deepEqual(d2.json.doctors.map((d) => d.doctorUid), ['dd-3']);
+      assert.equal(d2.json.hasMore, false);
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('TASK E: hosted cloud markers defeat leaked NODE_ENV=development across CORS, App Check, and Email Verification', () => {
+    const leakedEnv = {
+      K_SERVICE: 'lifecare-api',
+      K_CONFIGURATION: 'lifecare-api',
+      K_REVISION: 'lifecare-api-00001-abc',
+      NODE_ENV: 'development',
+      FUNCTIONS_EMULATOR: 'true',
+      ALLOWED_ORIGINS: 'http://localhost:5173, https://lifecare.example.org',
+    };
+    assert.equal(isHostedCloudEnvironment(leakedEnv), true);
+    assert.deepEqual(resolveAllowedOrigins(leakedEnv), ['https://lifecare.example.org']);
+    assert.equal(isAppCheckRequired(leakedEnv), true);
+    assert.equal(isEmailVerificationRequired(leakedEnv), true);
+
+    const leakedWithoutEmulator = {
+      FUNCTION_TARGET: 'api',
+      NODE_ENV: 'development',
+    };
+    assert.equal(isHostedCloudEnvironment(leakedWithoutEmulator), true);
+    assert.equal(isAppCheckRequired(leakedWithoutEmulator), true);
+    assert.equal(isEmailVerificationRequired(leakedWithoutEmulator), true);
+
+    // Local Firebase Functions emulator sets FUNCTION_TARGET, K_SERVICE, and
+    // K_REVISION="1" alongside FUNCTIONS_EMULATOR="true" (never K_CONFIGURATION/GAE_ENV).
+    const localEmulatorEnv = {
+      K_SERVICE: 'api',
+      K_REVISION: '1',
+      FUNCTION_TARGET: 'api',
+      FUNCTIONS_EMULATOR: 'true',
+    };
+    assert.equal(isHostedCloudEnvironment(localEmulatorEnv), false);
+    assert.equal(isAppCheckRequired(localEmulatorEnv), false);
+    assert.equal(isEmailVerificationRequired(localEmulatorEnv), false);
+  });
+
+  it('TASK E: handles post-commit Auth failures in registerDoctor (self-heal retry) and decideDoctorVerification (still revokes refresh tokens)', async () => {
+    const env = createFakeEnv();
+    env.addToken('tok-new-doc', { uid: 'doc-sync', email: 'sync@lifecare.test' });
+    env.addToken('tok-adm', { uid: 'adm-s', email: 'adms@lifecare.test', claims: { role: ROLES.ADMIN, adminGen: 1 } });
+    env.seedDoc(COLLECTIONS.ADMINS, 'adm-s', { uid: 'adm-s', status: 'active', generation: 1, activeGeneration: 1 });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-sus-sync', {
+      uid: 'doc-sus-sync',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.VERIFIED,
+      fullName: 'Dr. Sus Sync',
+    });
+    env.addToken('tok-doc-sus-sync', {
+      uid: 'doc-sus-sync',
+      email: 'ss@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.VERIFIED },
+    });
+
+    const origSetClaims = env.auth.setCustomUserClaims.bind(env.auth);
+    let failSetClaims = true;
+    env.auth.setCustomUserClaims = async (uid, claims) => {
+      if (failSetClaims) {
+        throw new Error('Auth service down');
+      }
+      return origSetClaims(uid, claims);
+    };
+
+    const api = await startServer(env);
+    try {
+      const regBody = {
+        fullName: 'Dr. Sync',
+        phoneNumber: '+1-555-0142',
+        registrationNumber: 'MC-SYNC-1',
+        issuingCouncil: 'Council',
+        specialization: 'GP',
+        clinicName: 'Clinic',
+      };
+      const firstReg = await api.request('POST', '/doctors/register', {
+        token: 'tok-new-doc',
+        body: regBody,
+      });
+      assert.equal(firstReg.status, 503);
+      assert.equal(firstReg.json.error.code, 'claim_sync_pending');
+      assert.equal(env.getDoc(COLLECTIONS.DOCTORS, 'doc-sync').claimSyncPending, true);
+      assert.equal(
+        env.getAuditLogs().some((e) => e.eventType === 'AUTH_CLAIM_SYNC_FAILED'),
+        true,
+      );
+
+      // Suspend decision fails claim update, yet MUST STILL revoke refresh tokens!
+      const susRes = await api.request('POST', '/admin/doctors/doc-sus-sync/decision', {
+        token: 'tok-adm',
+        body: { decision: 'suspended', reason: 'License review' },
+      });
+      assert.equal(susRes.status, 503);
+      assert.equal(susRes.json.error.code, 'reconciliation_required');
+      assert.equal(env.revokedUids.includes('doc-sus-sync'), true);
+      assert.equal(env.getDoc(COLLECTIONS.DOCTORS, 'doc-sus-sync').status, DOCTOR_STATUSES.SUSPENDED);
+      assert.equal(env.getDoc(COLLECTIONS.DOCTORS, 'doc-sus-sync').claimSyncPending, true);
+
+      // Recover Auth and retry registerDoctor -> self-heals claims (HTTP 200) without duplicating DOCTOR_REGISTERED.
+      failSetClaims = false;
+      const retryReg = await api.request('POST', '/doctors/register', {
+        token: 'tok-new-doc',
+        body: regBody,
+      });
+      assert.equal(retryReg.status, 200);
+      assert.equal(retryReg.json.repaired, true);
+      assert.equal(env.getClaims('doc-sync').role, ROLES.DOCTOR);
+      assert.equal(env.getDoc(COLLECTIONS.DOCTORS, 'doc-sync').claimSyncPending, false);
+      assert.equal(
+        env.getAuditLogs().filter((e) => e.eventType === 'DOCTOR_REGISTERED').length,
+        1,
+      );
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('TASK E: bootstrapAdmin emits failure audit on mid-step getUser error and cleans up leftover adminGen on revoke', async () => {
+    const quietLogger = { log: () => {} };
+    const docs = new Map();
+    const audits = [];
+    const auth = {
+      calls: 0,
+      async getUser(uid) {
+        this.calls += 1;
+        if (this.calls === 2) {
+          throw new Error('Auth lookup transient outage');
+        }
+        return { uid, disabled: false, customClaims: {} };
+      },
+      async setCustomUserClaims() {},
+      async revokeRefreshTokens() {},
+    };
+    const db = {
+      collection(name) {
+        return {
+          doc(id) {
+            const key = `${name}/${id}`;
+            return {
+              key,
+              name,
+              id,
+              async get() {
+                const d = docs.get(key);
+                return { exists: d !== undefined, data: () => (d ? { ...d } : undefined) };
+              },
+              async set(data, options) {
+                if (name === COLLECTIONS.AUDIT_LOGS) audits.push(data);
+                docs.set(key, options?.merge && docs.has(key) ? { ...docs.get(key), ...data } : { ...data });
+              },
+            };
+          },
+        };
+      },
+      async runTransaction(fn) {
+        const pending = [];
+        const tx = {
+          async get(ref) {
+            return ref.get();
+          },
+          set(ref, data, options) {
+            pending.push(() => ref.set(data, options));
+          },
+        };
+        const out = await fn(tx);
+        for (const w of pending) await w();
+        return out;
+      },
+    };
+    const FieldValue = { serverTimestamp: () => 'TS' };
+
+    await assert.rejects(
+      () => runAdminBootstrap({ auth, db, FieldValue, uid: 'adm-mid', confirmed: true, logger: quietLogger }),
+      /Auth lookup transient outage/,
+    );
+    assert.equal(docs.get(`${COLLECTIONS.ADMINS}/adm-mid`).status, 'failed');
+    assert.ok(docs.get(`${COLLECTIONS.ADMINS}/adm-mid`).lock);
+    assert.equal(audits.some((e) => e.eventType === 'ADMIN_BOOTSTRAP_FAILED' && e.failureStage === 'pre_claim_check'), true);
+
+    // Revoke cleans up leftover adminGen even when role !== 'admin'.
+    const state = { claims: { adminGen: 2, team: 'sec' } };
+    const cleanAuth = {
+      async getUser(uid) {
+        return { uid, disabled: false, customClaims: { ...state.claims } };
+      },
+      async setCustomUserClaims(_uid, claims) {
+        state.claims = { ...claims };
+      },
+      async revokeRefreshTokens() {},
+    };
+    docs.set(`${COLLECTIONS.ADMINS}/adm-leftover`, {
+      uid: 'adm-leftover',
+      status: 'revoked',
+      generation: 2,
+      activeGeneration: null,
+      lock: null,
+    });
+    const revRes = await runAdminBootstrap({
+      auth: cleanAuth,
+      db,
+      FieldValue,
+      uid: 'adm-leftover',
+      confirmed: true,
+      revoke: true,
+      logger: quietLogger,
+    });
+    assert.equal(revRes.status, 'revoked');
+    assert.deepEqual(state.claims, { team: 'sec' });
+  });
+});
+
+describe('Phase 5 Audit Findings Remediation (Tasks 1–5)', () => {
+  it('TASK 1: recovers pending doctor claim sync & token revocation idempotently via POST /admin/doctors/:uid/sync-auth', async () => {
+    const env = createFakeEnv();
+    env.addToken('tok-admin', {
+      uid: 'adm-rec',
+      email: 'admrec@lifecare.test',
+      claims: { role: ROLES.ADMIN, adminGen: 1, email_verified: true },
+    });
+    env.addToken('tok-pat', { uid: 'pat-rec', email: 'patrec@lifecare.test' });
+    env.seedDoc(COLLECTIONS.ADMINS, 'adm-rec', {
+      uid: 'adm-rec',
+      status: 'active',
+      generation: 1,
+      activeGeneration: 1,
+    });
+    env.addToken('tok-doc-stuck', {
+      uid: 'doc-stuck',
+      email: 'stuck@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.VERIFIED, team: 'cardio' },
+    });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-stuck', {
+      uid: 'doc-stuck',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.SUSPENDED,
+      fullName: 'Dr. Stuck',
+      email: 'stuck@lifecare.test',
+      claimSyncPending: true,
+      tokenRevokePending: true,
+      reconciliationRequired: true,
+      failureStage: 'set_custom_claims,revoke_refresh_tokens',
+      createdAt: new FakeTimestamp(env.now()),
+    });
+
+    const api = await startServer(env);
+    try {
+      // Non-admin denied.
+      assert.equal(
+        (await api.request('POST', '/admin/doctors/doc-stuck/sync-auth', { token: 'tok-pat' })).status,
+        403,
+      );
+
+      // Admin queue exposes reconciliation flags.
+      const queue = await api.request('GET', '/admin/verification-requests?status=suspended', {
+        token: 'tok-admin',
+      });
+      assert.equal(queue.status, 200);
+      assert.equal(queue.json.doctors[0].reconciliationRequired, true);
+      assert.equal(queue.json.doctors[0].claimSyncPending, true);
+      assert.equal(queue.json.doctors[0].tokenRevokePending, true);
+
+      // First sync recovers claims (preserving unrelated 'team') + revokes tokens + clears flags.
+      const recovered = await api.request('POST', '/admin/doctors/doc-stuck/sync-auth', {
+        token: 'tok-admin',
+      });
+      assert.equal(recovered.status, 200);
+      assert.equal(recovered.json.synced.claimUpdated, true);
+      assert.equal(recovered.json.synced.tokensRevoked, true);
+      assert.equal(recovered.json.doctor.reconciliationRequired, false);
+      assert.equal(recovered.json.doctor.claimSyncPending, false);
+      assert.equal(recovered.json.doctor.tokenRevokePending, false);
+      assert.deepEqual(env.getClaims('doc-stuck'), {
+        role: ROLES.DOCTOR,
+        doctorStatus: DOCTOR_STATUSES.SUSPENDED,
+        team: 'cardio',
+      });
+      assert.equal(env.revokedUids.includes('doc-stuck'), true);
+      assert.equal(
+        env.getAuditLogs().some((e) => e.eventType === 'AUTH_CLAIM_SYNC_RECOVERED'),
+        true,
+      );
+
+      // Failure during retry keeps flags pending and returns 503.
+      env.seedDoc(COLLECTIONS.DOCTORS, 'doc-fail', {
+        uid: 'doc-fail',
+        role: ROLES.DOCTOR,
+        status: DOCTOR_STATUSES.SUSPENDED,
+        fullName: 'Dr. Fail',
+        claimSyncPending: false,
+        tokenRevokePending: true,
+        reconciliationRequired: true,
+        createdAt: new FakeTimestamp(env.now()),
+      });
+      env.addToken('tok-doc-fail', {
+        uid: 'doc-fail',
+        email: 'fail@lifecare.test',
+        claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.SUSPENDED },
+      });
+      const origRevoke = env.auth.revokeRefreshTokens.bind(env.auth);
+      env.auth.revokeRefreshTokens = async () => {
+        throw new Error('Auth outage');
+      };
+      const failRes = await api.request('POST', '/admin/doctors/doc-fail/sync-auth', {
+        token: 'tok-admin',
+      });
+      assert.equal(failRes.status, 503);
+      assert.equal(env.getDoc(COLLECTIONS.DOCTORS, 'doc-fail').tokenRevokePending, true);
+      env.auth.revokeRefreshTokens = origRevoke;
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('TASK 2: clamps negative rate-limit counters and sets Retry-After on transaction ABORTED contention', async () => {
+    const env = createFakeEnv();
+    const store = createFirestoreRateLimitStore({
+      db: env.db,
+      FieldValue: env.FieldValue,
+      Timestamp: env.Timestamp,
+    });
+    const key = 'directory_read:pat-neg';
+    env.seedDoc('rateLimits', hashRateLimitKey(key), {
+      keyHash: hashRateLimitKey(key),
+      count: -10,
+      resetAtMs: env.now() + 60_000,
+    });
+    const res = await store.consume({
+      key,
+      windowMs: 60_000,
+      maxRequests: 2,
+      nowMs: env.now(),
+    });
+    assert.equal(res.allowed, true);
+    assert.equal(res.remaining, 1);
+
+    // Transaction ABORTED contention fails closed with 503 + Retry-After: 1.
+    const contentionEnv = createFakeEnv();
+    contentionEnv.rateLimitStore = {
+      async consume() {
+        const err = new Error('Transaction aborted due to contention');
+        err.code = 10;
+        throw err;
+      },
+    };
+    contentionEnv.addToken('tok-pat', { uid: 'pat-c', email: 'c@lifecare.test' });
+    const api = await startServer(contentionEnv);
+    try {
+      const r = await api.request('GET', '/consents/patient', { token: 'tok-pat' });
+      assert.equal(r.status, 503);
+      assert.equal(r.json.error.code, 'rate_limit_unavailable');
+      assert.equal(r.headers.get('retry-after'), '1');
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('TASK 3: higher scan floor avoids empty page across 15 consecutive expired consents with limit=1', async () => {
+    const env = createFakeEnv();
+    env.addToken('tok-doc', {
+      uid: 'doc-scan',
+      email: 'scan@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.VERIFIED },
+    });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-scan', {
+      uid: 'doc-scan',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.VERIFIED,
+      fullName: 'Dr. Scan',
+    });
+    env.seedDoc(COLLECTIONS.USERS, 'pat-s', { patientId: 'LC-pat-s', fullName: 'Pat Scan' });
+    for (let i = 0; i < 15; i += 1) {
+      env.seedDoc(COLLECTIONS.PATIENT_CONSENTS, `con-old-${i}`, {
+        consentId: `con-old-${i}`,
+        patientUid: 'pat-s',
+        doctorUid: 'doc-scan',
+        scopeType: 'categories',
+        allowedCategories: ['Other'],
+        status: 'active',
+        createdAt: new FakeTimestamp(env.now() + (100 - i) * 1000),
+        expiresAt: new FakeTimestamp(env.now() - 1000),
+        revokedAt: null,
+      });
+    }
+    env.seedDoc(COLLECTIONS.PATIENT_CONSENTS, 'con-good-16', {
+      consentId: 'con-good-16',
+      patientUid: 'pat-s',
+      doctorUid: 'doc-scan',
+      scopeType: 'categories',
+      allowedCategories: ['Other'],
+      status: 'active',
+      createdAt: new FakeTimestamp(env.now() + 1000),
+      expiresAt: new FakeTimestamp(env.now() + 86_400_000),
+      revokedAt: null,
+    });
+
+    const api = await startServer(env);
+    try {
+      const p1 = await api.request('GET', '/doctor/patients?limit=1', { token: 'tok-doc' });
+      assert.equal(p1.status, 200);
+      assert.deepEqual(p1.json.patients.map((p) => p.consentId), ['con-good-16']);
+      assert.equal(p1.json.hasMore, false);
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('TASK 4: warns when App Check or email verification is disabled or ALLOWED_ORIGINS unset in hosted cloud env', () => {
+    const warnings = [];
+    logCloudSecurityOverrideWarnings(
+      {
+        K_CONFIGURATION: 'lifecare-api',
+        REQUIRE_APP_CHECK: 'false',
+        REQUIRE_EMAIL_VERIFICATION: 'false',
+        ALLOWED_ORIGINS: '',
+      },
+      { warn: (msg) => warnings.push(msg) },
+    );
+    assert.equal(warnings.length, 3);
+    assert.match(warnings[0], /REQUIRE_APP_CHECK=false/);
+    assert.match(warnings[1], /REQUIRE_EMAIL_VERIFICATION=false/);
+    assert.match(warnings[2], /ALLOWED_ORIGINS/);
+
+    const localWarnings = [];
+    logCloudSecurityOverrideWarnings(
+      { FUNCTIONS_EMULATOR: 'true', REQUIRE_APP_CHECK: 'false' },
+      { warn: (msg) => localWarnings.push(msg) },
+    );
+    assert.equal(localWarnings.length, 0);
+  });
+
+  it('TASK 5: keeps pending doctorVerificationRequests snapshot consistent on PATCH /doctors/me without touching reviewed requests', async () => {
+    const env = createFakeEnv();
+    env.addToken('tok-doc-pend', {
+      uid: 'doc-p-sync',
+      email: 'ps@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.PENDING, email_verified: true },
+    });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-p-sync', {
+      uid: 'doc-p-sync',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.PENDING,
+      fullName: 'Dr. Pend Sync',
+      phoneNumber: '+1-555-0100',
+      specialization: 'General',
+      clinicName: 'Old Clinic',
+      latestRequestId: 'req-pend-1',
+    });
+    env.seedDoc(COLLECTIONS.VERIFICATION_REQUESTS, 'req-pend-1', {
+      requestId: 'req-pend-1',
+      doctorUid: 'doc-p-sync',
+      status: DOCTOR_STATUSES.PENDING,
+      specialization: 'General',
+      clinicName: 'Old Clinic',
+    });
+
+    const api = await startServer(env);
+    try {
+      const res = await api.request('PATCH', '/doctors/me', {
+        token: 'tok-doc-pend',
+        body: { specialization: 'Cardiology', clinicName: 'New Heart Clinic' },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(env.getDoc(COLLECTIONS.DOCTORS, 'doc-p-sync').clinicName, 'New Heart Clinic');
+      assert.equal(env.getDoc(COLLECTIONS.VERIFICATION_REQUESTS, 'req-pend-1').clinicName, 'New Heart Clinic');
+      assert.equal(env.getDoc(COLLECTIONS.VERIFICATION_REQUESTS, 'req-pend-1').specialization, 'Cardiology');
+      assert.equal(env.getDoc(COLLECTIONS.DOCTOR_DIRECTORY, 'doc-p-sync'), undefined);
+
+      // Previously reviewed (rejected) request snapshot must never be mutated.
+      env.seedDoc(COLLECTIONS.VERIFICATION_REQUESTS, 'req-pend-1', {
+        requestId: 'req-pend-1',
+        doctorUid: 'doc-p-sync',
+        status: DOCTOR_STATUSES.REJECTED,
+        specialization: 'Archived',
+        clinicName: 'Archived Clinic',
+      });
+      await api.request('PATCH', '/doctors/me', {
+        token: 'tok-doc-pend',
+        body: { clinicName: 'Another Clinic' },
+      });
+      assert.equal(env.getDoc(COLLECTIONS.VERIFICATION_REQUESTS, 'req-pend-1').clinicName, 'Archived Clinic');
+    } finally {
+      await api.close();
+    }
+  });
+});
+
+describe('Phase 5 Finalization Audit Fixes (M-1–M-3, L-1–L-8)', () => {
+  it('M-1: suspended -> verified where setCustomUserClaims fails preserves pre-existing tokenRevokePending', async () => {
+    const env = createFakeEnv();
+    env.addToken('tok-admin', {
+      uid: 'adm-m1',
+      email: 'admm1@lifecare.test',
+      claims: { role: ROLES.ADMIN, adminGen: 1, email_verified: true },
+    });
+    env.seedDoc(COLLECTIONS.ADMINS, 'adm-m1', {
+      uid: 'adm-m1',
+      status: 'active',
+      generation: 1,
+      activeGeneration: 1,
+    });
+    env.addToken('tok-doc-m1', {
+      uid: 'doc-m1',
+      email: 'm1@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.VERIFIED },
+    });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-m1', {
+      uid: 'doc-m1',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.SUSPENDED,
+      fullName: 'Dr. M1',
+      email: 'm1@lifecare.test',
+      authSyncVersion: 2,
+      claimSyncPending: true,
+      tokenRevokePending: true,
+      reconciliationRequired: true,
+      failureStage: 'set_custom_claims,revoke_refresh_tokens',
+      createdAt: new FakeTimestamp(env.now()),
+    });
+
+    const origSet = env.auth.setCustomUserClaims.bind(env.auth);
+    env.auth.setCustomUserClaims = async () => {
+      throw new Error('Auth claim write failed');
+    };
+
+    const api = await startServer(env);
+    try {
+      const res = await api.request('POST', '/admin/doctors/doc-m1/decision', {
+        token: 'tok-admin',
+        body: {
+          decision: 'verified',
+          verificationMethod: 'official_council_portal',
+          evidenceReference: 'COUNCIL-M1-2026',
+        },
+      });
+      assert.equal(res.status, 503);
+      const updated = env.getDoc(COLLECTIONS.DOCTORS, 'doc-m1');
+      assert.equal(updated.status, DOCTOR_STATUSES.VERIFIED);
+      assert.equal(updated.claimSyncPending, true);
+      assert.equal(updated.tokenRevokePending, true);
+      assert.equal(updated.reconciliationRequired, true);
+      assert.match(updated.failureStage, /set_custom_claims/);
+      assert.match(updated.failureStage, /revoke_refresh_tokens/);
+    } finally {
+      env.auth.setCustomUserClaims = origSet;
+      await api.close();
+    }
+  });
+
+  it('M-2 & M-3: syncDoctorAuthState skips stale claim writes and never emits AUTH_CLAIM_SYNC_RECOVERED on authSyncVersion race', async () => {
+    const env = createFakeEnv();
+    env.addToken('tok-admin', {
+      uid: 'adm-m2',
+      email: 'admm2@lifecare.test',
+      claims: { role: ROLES.ADMIN, adminGen: 1, email_verified: true },
+    });
+    env.seedDoc(COLLECTIONS.ADMINS, 'adm-m2', {
+      uid: 'adm-m2',
+      status: 'active',
+      generation: 1,
+      activeGeneration: 1,
+    });
+    env.addToken('tok-doc-m2', {
+      uid: 'doc-m2',
+      email: 'm2@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.PENDING },
+    });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-m2', {
+      uid: 'doc-m2',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.VERIFIED,
+      fullName: 'Dr. M2',
+      authSyncVersion: 3,
+      claimSyncPending: true,
+      tokenRevokePending: false,
+      reconciliationRequired: true,
+      failureStage: 'set_custom_claims',
+      createdAt: new FakeTimestamp(env.now()),
+    });
+
+    const origGetUser = env.auth.getUser.bind(env.auth);
+    let bumped = false;
+    env.auth.getUser = async (uid) => {
+      const user = await origGetUser(uid);
+      if (uid === 'doc-m2' && !bumped) {
+        bumped = true;
+        // Simulate concurrent transition bumping authSyncVersion while getUser was in flight.
+        env.seedDoc(COLLECTIONS.DOCTORS, 'doc-m2', {
+          ...env.getDoc(COLLECTIONS.DOCTORS, 'doc-m2'),
+          status: DOCTOR_STATUSES.SUSPENDED,
+          authSyncVersion: 4,
+          claimSyncPending: true,
+          tokenRevokePending: true,
+          reconciliationRequired: true,
+          failureStage: 'set_custom_claims,revoke_refresh_tokens',
+        });
+      }
+      return user;
+    };
+
+    const api = await startServer(env);
+    try {
+      const res = await api.request('POST', '/admin/doctors/doc-m2/sync-auth', {
+        token: 'tok-admin',
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.json.synced.skippedStaleClaim, true);
+      assert.equal(res.json.synced.claimUpdated, false);
+      assert.equal(res.json.synced.tokensRevoked, false);
+      assert.equal(res.json.synced.alreadySynced, false);
+      // Newer flags and claims must not be overwritten or falsely reported recovered.
+      const latest = env.getDoc(COLLECTIONS.DOCTORS, 'doc-m2');
+      assert.equal(latest.status, DOCTOR_STATUSES.SUSPENDED);
+      assert.equal(latest.authSyncVersion, 4);
+      assert.equal(latest.tokenRevokePending, true);
+      assert.equal(latest.reconciliationRequired, true);
+      assert.equal(env.getClaims('doc-m2').doctorStatus, DOCTOR_STATUSES.PENDING);
+      assert.equal(
+        env.getAuditLogs().some((e) => e.eventType === 'AUTH_CLAIM_SYNC_RECOVERED'),
+        false,
+      );
+    } finally {
+      env.auth.getUser = origGetUser;
+      await api.close();
+    }
+  });
+
+  it('L-1: registerDoctor retry and decideDoctorVerification emit AUTH_CLAIM_SYNC_RECOVERED when clearing prior flags', async () => {
+    const env = createFakeEnv();
+    env.addToken('tok-doc-l1', {
+      uid: 'doc-l1',
+      email: 'l1@lifecare.test',
+      claims: { email_verified: true },
+    });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-l1', {
+      uid: 'doc-l1',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.PENDING,
+      fullName: 'Dr. L1',
+      email: 'l1@lifecare.test',
+      latestRequestId: 'req-l1',
+      authSyncVersion: 1,
+      claimSyncPending: true,
+      tokenRevokePending: false,
+      reconciliationRequired: true,
+      failureStage: 'set_custom_claims',
+      createdAt: new FakeTimestamp(env.now()),
+    });
+    env.addToken('tok-admin-l1', {
+      uid: 'adm-l1',
+      email: 'adml1@lifecare.test',
+      claims: { role: ROLES.ADMIN, adminGen: 1, email_verified: true },
+    });
+    env.seedDoc(COLLECTIONS.ADMINS, 'adm-l1', {
+      uid: 'adm-l1',
+      status: 'active',
+      generation: 1,
+      activeGeneration: 1,
+    });
+    env.addToken('tok-doc-l1b', {
+      uid: 'doc-l1b',
+      email: 'l1b@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.PENDING },
+    });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-l1b', {
+      uid: 'doc-l1b',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.PENDING,
+      fullName: 'Dr. L1B',
+      email: 'l1b@lifecare.test',
+      authSyncVersion: 1,
+      claimSyncPending: true,
+      tokenRevokePending: false,
+      reconciliationRequired: true,
+      failureStage: 'set_custom_claims',
+      createdAt: new FakeTimestamp(env.now()),
+    });
+
+    const api = await startServer(env);
+    try {
+      const retryRes = await api.request('POST', '/doctors/register', {
+        token: 'tok-doc-l1',
+        body: {
+          fullName: 'Dr. L1',
+          phoneNumber: '+1-555-0100',
+          registrationNumber: 'MC-L1-001',
+          issuingCouncil: 'State Medical Council',
+          specialization: 'Internal Medicine',
+          clinicName: 'Metro Hospital',
+        },
+      });
+      assert.equal(retryRes.status, 200);
+      assert.equal(env.getDoc(COLLECTIONS.DOCTORS, 'doc-l1').claimSyncPending, false);
+      assert.equal(
+        env.getAuditLogs().some(
+          (e) =>
+            e.eventType === 'AUTH_CLAIM_SYNC_RECOVERED' &&
+            e.doctorUid === 'doc-l1',
+        ),
+        true,
+      );
+
+      const decideRes = await api.request('POST', '/admin/doctors/doc-l1b/decision', {
+        token: 'tok-admin-l1',
+        body: {
+          decision: 'verified',
+          verificationMethod: 'official_council_portal',
+          evidenceReference: 'COUNCIL-L1B-2026',
+        },
+      });
+      assert.equal(decideRes.status, 200);
+      assert.equal(env.getDoc(COLLECTIONS.DOCTORS, 'doc-l1b').claimSyncPending, false);
+      assert.equal(
+        env.getAuditLogs().some(
+          (e) =>
+            e.eventType === 'AUTH_CLAIM_SYNC_RECOVERED' &&
+            e.doctorUid === 'doc-l1b',
+        ),
+        true,
+      );
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('L-2: separates consent_revoke from consent_write and admin_read from admin_action rate-limit buckets', async () => {
+    const env = createFakeEnv();
+    env.addToken('tok-pat-l2', {
+      uid: 'pat-l2',
+      email: 'patl2@lifecare.test',
+      claims: { email_verified: true },
+    });
+    env.seedDoc(COLLECTIONS.USERS, 'pat-l2', { patientId: 'LC-pat-l2', fullName: 'Pat L2' });
+    env.seedDoc(COLLECTIONS.PATIENT_CONSENTS, 'con-l2', {
+      consentId: 'con-l2',
+      patientUid: 'pat-l2',
+      doctorUid: 'doc-l2',
+      status: 'active',
+      scopeType: 'categories',
+      allowedCategories: ['Other'],
+      createdAt: new FakeTimestamp(env.now()),
+      expiresAt: new FakeTimestamp(env.now() + 86_400_000),
+      revokedAt: null,
+    });
+    env.addToken('tok-admin-l2', {
+      uid: 'adm-l2',
+      email: 'adml2@lifecare.test',
+      claims: { role: ROLES.ADMIN, adminGen: 1, email_verified: true },
+    });
+    env.seedDoc(COLLECTIONS.ADMINS, 'adm-l2', {
+      uid: 'adm-l2',
+      status: 'active',
+      generation: 1,
+      activeGeneration: 1,
+    });
+    env.addToken('tok-doc-l2', {
+      uid: 'doc-l2',
+      email: 'docl2@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.VERIFIED },
+    });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-l2', {
+      uid: 'doc-l2',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.VERIFIED,
+      fullName: 'Dr. L2',
+      createdAt: new FakeTimestamp(env.now()),
+    });
+
+    env.rateLimitStore = createInMemoryRateLimitStore();
+    env.rateLimits = {
+      CONSENT_WRITE: { windowMs: 60_000, maxRequests: 1 },
+      CONSENT_REVOKE: { windowMs: 60_000, maxRequests: 5 },
+      ADMIN_READ: { windowMs: 60_000, maxRequests: 1 },
+      ADMIN_ACTION: { windowMs: 60_000, maxRequests: 5 },
+    };
+    const api = await startServer(env);
+    try {
+      // Exhaust CONSENT_WRITE.
+      await api.request('POST', '/consents', {
+        token: 'tok-pat-l2',
+        body: {
+          doctorUid: 'doc-l2',
+          scopeType: 'categories',
+          allowedCategories: ['Other'],
+          expiresAt: new Date(env.now() + 86_400_000).toISOString(),
+        },
+      });
+      const blockedWrite = await api.request('POST', '/consents', {
+        token: 'tok-pat-l2',
+        body: {
+          doctorUid: 'doc-l2',
+          scopeType: 'categories',
+          allowedCategories: ['Other'],
+          expiresAt: new Date(env.now() + 86_400_000).toISOString(),
+        },
+      });
+      assert.equal(blockedWrite.status, 429);
+
+      // Revoke MUST still succeed immediately under its own bucket.
+      const revokeRes = await api.request('POST', '/consents/con-l2/revoke', {
+        token: 'tok-pat-l2',
+      });
+      assert.equal(revokeRes.status, 200);
+
+      // Exhaust ADMIN_READ; sync-auth (ADMIN_ACTION) MUST still succeed.
+      assert.equal(
+        (await api.request('GET', '/admin/audit-logs', { token: 'tok-admin-l2' })).status,
+        200,
+      );
+      assert.equal(
+        (await api.request('GET', '/admin/audit-logs', { token: 'tok-admin-l2' })).status,
+        429,
+      );
+      const syncRes = await api.request('POST', '/admin/doctors/doc-l2/sync-auth', {
+        token: 'tok-admin-l2',
+      });
+      assert.equal(syncRes.status, 200);
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('L-3 & L-4: createRateLimiter fails closed (503) in hosted cloud without store and rejects invalid limits', async () => {
+    assert.throws(
+      () =>
+        createRateLimiter({
+          store: null,
+          bucketName: 'bad_window',
+          windowMs: 0,
+          maxRequests: 10,
+        }),
+      /windowMs/,
+    );
+    assert.throws(
+      () =>
+        createRateLimiter({
+          store: null,
+          bucketName: 'bad_max',
+          windowMs: 1000,
+          maxRequests: 0,
+        }),
+      /maxRequests/,
+    );
+
+    const hostedLimiter = createRateLimiter({
+      store: null,
+      bucketName: 'hosted_missing_store',
+      windowMs: 60_000,
+      maxRequests: 5,
+      env: { K_CONFIGURATION: 'lifecare-api' },
+    });
+    const nextErr = await new Promise((resolve) => {
+      hostedLimiter({}, { set() {} }, (err) => resolve(err));
+    });
+    assert.equal(nextErr?.status, 503);
+    assert.equal(nextErr?.code, 'rate_limit_unavailable');
+  });
+
+  it('L-6: repeating sync-auth on already-synced suspended doctor is idempotent with no extra revoke or audit log', async () => {
+    const env = createFakeEnv();
+    env.addToken('tok-admin-l6', {
+      uid: 'adm-l6',
+      email: 'adml6@lifecare.test',
+      claims: { role: ROLES.ADMIN, adminGen: 1, email_verified: true },
+    });
+    env.seedDoc(COLLECTIONS.ADMINS, 'adm-l6', {
+      uid: 'adm-l6',
+      status: 'active',
+      generation: 1,
+      activeGeneration: 1,
+    });
+    env.addToken('tok-doc-l6', {
+      uid: 'doc-l6',
+      email: 'docl6@lifecare.test',
+      claims: { role: ROLES.DOCTOR, doctorStatus: DOCTOR_STATUSES.SUSPENDED },
+    });
+    env.seedDoc(COLLECTIONS.DOCTORS, 'doc-l6', {
+      uid: 'doc-l6',
+      role: ROLES.DOCTOR,
+      status: DOCTOR_STATUSES.SUSPENDED,
+      fullName: 'Dr. L6',
+      claimSyncPending: false,
+      tokenRevokePending: false,
+      reconciliationRequired: false,
+      createdAt: new FakeTimestamp(env.now()),
+    });
+
+    const api = await startServer(env);
+    try {
+      const res = await api.request('POST', '/admin/doctors/doc-l6/sync-auth', {
+        token: 'tok-admin-l6',
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.json.synced.alreadySynced, true);
+      assert.equal(res.json.synced.claimUpdated, false);
+      assert.equal(res.json.synced.tokensRevoked, false);
+      assert.equal(env.revokedUids.includes('doc-l6'), false);
+      assert.equal(env.getAuditLogs().length, 0);
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('L-8: malformed doctorDirectory entries missing text fields do not crash search', async () => {
+    const env = createFakeEnv();
+    env.addToken('tok-pat-l8', { uid: 'pat-l8', email: 'patl8@lifecare.test' });
+    env.seedDoc(COLLECTIONS.DOCTOR_DIRECTORY, 'doc-malformed', {
+      doctorUid: 'doc-malformed',
+      fullName: null,
+      specialization: 123,
+      clinicName: undefined,
+      issuingCouncil: {},
+      status: DOCTOR_STATUSES.VERIFIED,
+    });
+    env.seedDoc(COLLECTIONS.DOCTOR_DIRECTORY, 'doc-good', {
+      doctorUid: 'doc-good',
+      fullName: 'Dr. Searchable',
+      specialization: 'Cardiology',
+      clinicName: 'Heart Center',
+      issuingCouncil: 'State Council',
+      status: DOCTOR_STATUSES.VERIFIED,
+    });
+
+    const api = await startServer(env);
+    try {
+      const res = await api.request('GET', '/doctors/verified?search=cardio', {
+        token: 'tok-pat-l8',
+      });
+      assert.equal(res.status, 200);
+      assert.deepEqual(
+        res.json.doctors.map((d) => d.doctorUid),
+        ['doc-good'],
+      );
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('env.js: detects GAE_ENV as hosted cloud and logs startup warnings through createApiApp', () => {
+    assert.equal(isHostedCloudEnvironment({ GAE_ENV: 'standard', FUNCTIONS_EMULATOR: 'true' }), true);
+    assert.equal(isHostedCloudEnvironment({ FUNCTIONS_EMULATOR: 'true', K_SERVICE: 'api', K_REVISION: '1' }), false);
+
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (msg) => warnings.push(msg);
+    try {
+      const env = createFakeEnv();
+      createApiApp({
+        auth: env.auth,
+        db: env.db,
+        FieldValue: env.FieldValue,
+        Timestamp: env.Timestamp,
+        corsEnv: { K_CONFIGURATION: 'lifecare-api', REQUIRE_APP_CHECK: 'false', ALLOWED_ORIGINS: '' },
+      });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(warnings.some((w) => /REQUIRE_APP_CHECK=false/.test(w)), true);
+    assert.equal(warnings.some((w) => /ALLOWED_ORIGINS/.test(w)), true);
   });
 });

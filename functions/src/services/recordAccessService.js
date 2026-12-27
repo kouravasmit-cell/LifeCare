@@ -6,6 +6,7 @@ const {
   CONSENT_SCOPES,
   CONSENT_STATUSES,
   DOCTOR_STATUSES,
+  MAX_ALLOWED_RECORD_IDS,
   ROLES,
 } = require('../lib/constants');
 const { HttpError } = require('../lib/errors');
@@ -16,6 +17,8 @@ const {
   timestampToIso,
   timestampToMillis,
 } = require('../lib/validation');
+
+const MAX_CONSENT_SCAN_BATCHES = 5;
 
 function sanitizeRecord(id, data) {
   return {
@@ -94,55 +97,110 @@ async function listAuthorizedPatients(
       data?.doctorUid === user.uid && data?.status === CONSENT_STATUSES.ACTIVE,
   );
 
-  let queryRef = db
-    .collection(COLLECTIONS.PATIENT_CONSENTS)
-    .where('doctorUid', '==', user.uid)
-    .where('status', '==', CONSENT_STATUSES.ACTIVE)
-    .orderBy('createdAt', 'desc');
-  if (cursorSnap) {
-    queryRef = queryRef.startAfter(cursorSnap);
-  }
-  const snapshot = await queryRef.limit(limit + 1).get();
-  const { pageDocs, nextCursor, hasMore } = slicePageDocs(snapshot.docs, limit);
+  // Bounded multi-batch scan with a higher minimum batch floor (25..100) avoids
+  // empty/sparse intermediate pages when active-status consents have expired or
+  // reference missing patient docs. Caches patient profile lookups per call.
+  const batchSize = Math.min(Math.max(limit * 2, 25), 100);
+  const validPatients = [];
+  const patientCache = new Map();
+  let scanCursorSnap = cursorSnap;
+  let lastScannedDoc = null;
+  let exhausted = false;
 
-  const activeConsents = pageDocs
-    .map((doc) => doc.data())
-    .filter((consent) => {
-      if (consent.revokedAt) return false;
-      const expiresMs = timestampToMillis(consent.expiresAt);
-      return Boolean(expiresMs && expiresMs > nowMs);
-    });
+  for (let i = 0; i < MAX_CONSENT_SCAN_BATCHES; i += 1) {
+    let queryRef = db
+      .collection(COLLECTIONS.PATIENT_CONSENTS)
+      .where('doctorUid', '==', user.uid)
+      .where('status', '==', CONSENT_STATUSES.ACTIVE)
+      .orderBy('createdAt', 'desc');
+    if (scanCursorSnap) {
+      queryRef = queryRef.startAfter(scanCursorSnap);
+    }
+    const snapshot = await queryRef.limit(batchSize).get();
+    if (snapshot.docs.length === 0) {
+      exhausted = true;
+      break;
+    }
 
-  const patientEntries = await Promise.all(
-    activeConsents.map(async (consent) => {
-      const patientSnap = await db
-        .collection(COLLECTIONS.USERS)
-        .doc(consent.patientUid)
-        .get();
-      if (!patientSnap.exists) {
-        return null;
+    const activeConsents = snapshot.docs
+      .map((doc) => ({ doc, consent: doc.data() }))
+      .filter(({ consent }) => {
+        if (consent.revokedAt) return false;
+        const expiresMs = timestampToMillis(consent.expiresAt);
+        return Boolean(expiresMs && expiresMs > nowMs);
+      });
+
+    const missingPatientUids = [
+      ...new Set(
+        activeConsents
+          .map(({ consent }) => consent.patientUid)
+          .filter((uid) => !patientCache.has(uid)),
+      ),
+    ];
+    if (missingPatientUids.length > 0) {
+      const fetchedSnaps = await Promise.all(
+        missingPatientUids.map((uid) =>
+          db.collection(COLLECTIONS.USERS).doc(uid).get(),
+        ),
+      );
+      for (let k = 0; k < missingPatientUids.length; k += 1) {
+        patientCache.set(missingPatientUids[k], fetchedSnaps[k]);
+      }
+    }
+
+    lastScannedDoc = snapshot.docs[snapshot.docs.length - 1];
+
+    for (let idx = 0; idx < activeConsents.length; idx += 1) {
+      const { doc, consent } = activeConsents[idx];
+      const patientSnap = patientCache.get(consent.patientUid);
+      if (!patientSnap?.exists) {
+        continue;
       }
       const patientData = patientSnap.data();
-      return {
-        consentId: consent.consentId,
-        patientUid: consent.patientUid,
-        patientName: patientData.fullName || 'LifeCare patient',
-        scopeType: consent.scopeType,
-        allowedCategories: Array.isArray(consent.allowedCategories)
-          ? consent.allowedCategories
-          : [],
-        allowedRecordCount: Array.isArray(consent.allowedRecordIds)
-          ? consent.allowedRecordIds.length
-          : 0,
-        expiresAt: timestampToIso(consent.expiresAt),
-      };
-    }),
-  );
+      validPatients.push({
+        doc,
+        entry: {
+          consentId: consent.consentId,
+          patientUid: consent.patientUid,
+          patientName: patientData.fullName || 'LifeCare patient',
+          scopeType: consent.scopeType,
+          allowedCategories: Array.isArray(consent.allowedCategories)
+            ? consent.allowedCategories
+            : [],
+          allowedRecordCount: Array.isArray(consent.allowedRecordIds)
+            ? consent.allowedRecordIds.length
+            : 0,
+          expiresAt: timestampToIso(consent.expiresAt),
+        },
+      });
+      if (validPatients.length > limit) {
+        break;
+      }
+    }
+
+    if (validPatients.length > limit) {
+      break;
+    }
+    if (snapshot.docs.length < batchSize) {
+      exhausted = true;
+      break;
+    }
+    scanCursorSnap = lastScannedDoc;
+  }
+
+  if (validPatients.length > limit) {
+    const pagePatients = validPatients.slice(0, limit);
+    return {
+      patients: pagePatients.map((p) => p.entry),
+      nextCursor: pagePatients[pagePatients.length - 1].doc.id,
+      hasMore: true,
+    };
+  }
 
   return {
-    patients: patientEntries.filter(Boolean),
-    nextCursor,
-    hasMore,
+    patients: validPatients.map((p) => p.entry),
+    nextCursor: !exhausted && lastScannedDoc ? lastScannedDoc.id : null,
+    hasMore: !exhausted && Boolean(lastScannedDoc),
   };
 }
 
@@ -409,7 +467,7 @@ async function getAuthorizedPatientRecords(
       );
     }
     const allowedRecordIds = Array.isArray(consent.allowedRecordIds)
-      ? consent.allowedRecordIds
+      ? consent.allowedRecordIds.slice(0, MAX_ALLOWED_RECORD_IDS)
       : [];
     const allowedSet = new Set(allowedRecordIds);
 
@@ -453,31 +511,45 @@ async function getAuthorizedPatientRecords(
       idsToFetch = [requestedId];
     }
 
-    if (cursor) {
-      const cursorId = requireDocumentId(cursor, 'Cursor');
-      const idx = idsToFetch.indexOf(cursorId);
-      if (idx < 0) {
-        throw new HttpError(400, 'invalid_cursor', 'Pagination cursor is invalid.');
-      }
-      idsToFetch = idsToFetch.slice(idx + 1);
+    const cursorId =
+      cursor !== undefined && cursor !== null && String(cursor).trim() !== ''
+        ? requireDocumentId(String(cursor), 'Cursor')
+        : null;
+    if (cursorId && !idsToFetch.includes(cursorId)) {
+      throw new HttpError(400, 'invalid_cursor', 'Pagination cursor is invalid.');
     }
 
-    const pagedIds = slicePageDocs(
-      idsToFetch.map((id) => ({ id })),
-      limit,
-    );
-    nextCursor = pagedIds.nextCursor;
-    hasMore = pagedIds.hasMore;
-
+    // Allowed record IDs are strictly capped (<= 50), so sorting globally by
+    // createdAt desc (id tie-breaker) before slicing yields stable ordering
+    // across all pages instead of per-page local sorting.
     const snaps = await Promise.all(
-      pagedIds.pageDocs.map(({ id }) =>
+      idsToFetch.map((id) =>
         db.collection(COLLECTIONS.MEDICAL_RECORDS).doc(id).get(),
       ),
     );
-    records = snaps
+    let orderedRecords = snaps
       .filter((snap) => snap.exists && snap.data().patientUid === consent.patientUid)
       .map((snap) => sanitizeRecord(snap.id, snap.data()))
-      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      .sort((a, b) => {
+        const cmp = (b.createdAt || '').localeCompare(a.createdAt || '');
+        if (cmp !== 0) return cmp;
+        if (a.id < b.id) return -1;
+        if (a.id > b.id) return 1;
+        return 0;
+      });
+
+    if (cursorId) {
+      const idx = orderedRecords.findIndex((rec) => rec.id === cursorId);
+      if (idx < 0) {
+        throw new HttpError(400, 'invalid_cursor', 'Pagination cursor is invalid.');
+      }
+      orderedRecords = orderedRecords.slice(idx + 1);
+    }
+
+    const pagedRecords = slicePageDocs(orderedRecords, limit);
+    records = pagedRecords.pageDocs;
+    nextCursor = pagedRecords.nextCursor;
+    hasMore = pagedRecords.hasMore;
   } else {
     await writeAuditLog(db, FieldValue, {
       eventType: AUDIT_EVENT_TYPES.RECORD_ACCESS_DENIED,
@@ -520,7 +592,7 @@ async function getAuthorizedPatientRecords(
         ? consent.allowedCategories
         : [],
       allowedRecordCount: Array.isArray(consent.allowedRecordIds)
-        ? consent.allowedRecordIds.length
+        ? Math.min(consent.allowedRecordIds.length, MAX_ALLOWED_RECORD_IDS)
         : 0,
       expiresAt: timestampToIso(consent.expiresAt),
     },

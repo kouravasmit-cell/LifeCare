@@ -23,7 +23,7 @@ service cloud.firestore {
         return (!('fullName' in request.resource.data)
             || (
               request.resource.data.fullName is string
-              && request.resource.data.fullName.size() > 0
+              && request.resource.data.fullName.trim().size() > 0
               && request.resource.data.fullName.size() <= 100
             ))
           && (!('phoneNumber' in request.resource.data)
@@ -40,7 +40,7 @@ service cloud.firestore {
         return (!changedKeys.hasAny(['fullName'])
             || (
               request.resource.data.fullName is string
-              && request.resource.data.fullName.size() > 0
+              && request.resource.data.fullName.trim().size() > 0
               && request.resource.data.fullName.size() <= 100
             ))
           && (!changedKeys.hasAny(['phoneNumber'])
@@ -234,6 +234,16 @@ service cloud.firestore {
     // =====================================
 
     match /auditLogs/{eventId} {
+      allow read, write: if false;
+    }
+
+
+    // =====================================
+    // RATE LIMIT BUCKETS (Server-Only)
+    // SHA-256 hashed keys written exclusively by backend Cloud Functions.
+    // =====================================
+
+    match /rateLimits/{bucketId} {
       allow read, write: if false;
     }
 

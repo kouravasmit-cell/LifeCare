@@ -31,12 +31,14 @@ LifeCare is a Lifelong Digital Healthcare Record Management System (`lifecare-b5
 - **Trusted Backend API (`functions/src/app.js`):**
   - Security headers (`X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cache-Control: no-store`) set before `cors()` and `express.json({ limit: '32kb' })`.
   - Environment-aware CORS (`functions/src/lib/cors.js`): exact **`https://` origins only** in production via `ALLOWED_ORIGINS` (no wildcards, no HTTP, no paths/query/credentials); loopback HTTP origins permitted only in local emulator/dev/test mode.
-  - Firebase App Check gate (`functions/src/middleware/appCheck.js`): fail-closed in production (default required outside dev/emulator/test unless `REQUIRE_APP_CHECK=false`; returns `503` if verifier missing, `401` if header missing/invalid). `/health` remains exempt.
+  - Hosted-cloud vs. local-dev guard (`functions/src/lib/env.js`): deployed cloud markers (`K_CONFIGURATION`, `GAE_ENV`, or `K_SERVICE`/`K_REVISION`/`FUNCTION_TARGET` without `FUNCTIONS_EMULATOR="true"`) defeat any accidentally leaked `NODE_ENV=development` across CORS, App Check, and email verification simultaneously.
+  - Firebase App Check (`functions/src/middleware/appCheck.js` + `frontend/src/firebase/firebase.js`): frontend integrates `firebase/app-check` (`ReCaptchaEnterpriseProvider` via `VITE_RECAPTCHA_ENTERPRISE_SITE_KEY`; debug tokens strictly dev-only) and attaches `X-Firebase-AppCheck` in `apiClient.js` (retries once on `app_check_invalid`; never signs out valid Auth sessions on App Check errors). Backend stays fail-closed by default outside local dev/emulator/test (`/health` exempt).
   - Authentication (`functions/src/middleware/auth.js`): `auth.verifyIdToken(token, true)` checks signature, expiry, revocation, and disabled status.
-  - Email Verification (`createRequireEmailVerified`): fail-closed (`403 email_not_verified`) in production by default for doctor registration/resubmission, consent grant, doctor PHI reads, and all `/admin/*` endpoints (consent **revocation** stays allowed for patient safety).
-  - Rate Limiting (`functions/src/middleware/rateLimit.js`): injectable store contract returning HTTP `429` + `Retry-After` (and fail-closed `503` on store error). An in-memory store exists strictly for local tests; production requires distributed edge limiting (Cloud Armor / API Gateway / Redis).
+  - Email Verification (`createRequireEmailVerified`): fail-closed (`403 email_not_verified`) in production by default for doctor registration/resubmission, `PATCH /doctors/me`, consent grant, doctor PHI reads, and all `/admin/*` endpoints (consent **revocation** stays allowed for patient safety). `rejected`/`suspended` doctors cannot edit profile fields (`403 profile_update_forbidden`). Portals display `<EmailVerificationBanner />` with resend and reload/token refresh actions.
+  - Rate Limiting (`functions/src/middleware/rateLimit.js`): `functions/index.js` wires `createFirestoreRateLimitStore` (atomic Firestore transactions, SHA-256 hashed bucket IDs in server-only `rateLimits/{bucketId}`, `expireAt` TTL Timestamp, `HTTP 429` + `Retry-After`, fail-closed `503` on outage) across **all** authenticated routes (including `GET /doctors/verified`, `GET /doctors/me`, `PATCH /doctors/me`, `GET /consents/patient`, and `GET /audit/me`). Cloud Armor / API Gateway edge protection remains recommended for high-volume unauthenticated DDoS.
   - Fenced Admin Gate (`createRequireActiveAdmin`): requires `role === "admin"`, `admins/{uid}.status === "active"`, **and** matching fencing token (`decoded.adminGen === admins/{uid}.activeGeneration`).
-  - Deduplicated 401 Session Handling (`apiClient.js` + `AuthContext.jsx`): simultaneous `401` responses collapse to one `signOut`, stale `401`s from previous accounts are ignored, and ordinary `403` errors never sign out the user.
+  - Post-commit Auth sync reconciliation: `registerDoctor`, `resubmitDoctorVerification`, and `decideDoctorVerification` flag `claimSyncPending`/`tokenRevokePending`/`reconciliationRequired`, emit non-PHI `AUTH_CLAIM_SYNC_FAILED` audit events, keep executing `revokeRefreshTokens` on reject/suspend even if claim sync fails, and return `503` (pending `registerDoctor` retries self-heal claim sync without duplicating audit rows).
+  - Deduplicated 401 Session Handling (`apiClient.js` + `AuthContext.jsx`): simultaneous `401` responses (including `auth/id-token-revoked`) collapse to one `signOut`, stale `401`s from previous accounts are ignored, and `403` or App Check errors never sign out the user.
 
 ## 4. Database Architecture (Cloud Firestore)
 
@@ -50,15 +52,17 @@ LifeCare is a Lifelong Digital Healthcare Record Management System (`lifecare-b5
 | `patientConsents/{consentId}` | Owner patient read only; server-only writes | Explicit scopes (`categories` or `records` only), max 365-day expiry, revocable |
 | `admins/{adminUid}` | Server-only (`allow read, write: if false`) | `status`, `operationId`, `generation`, `activeGeneration`, `lock`, reconciliation flags |
 | `auditLogs/{eventId}` | Server-only append-only (`allow read, write: if false`) | Non-PHI security & lifecycle audit trail |
+| `rateLimits/{bucketId}` | Server-only (`allow read, write: if false`) | SHA-256 hashed rate-limit counters with `expireAt` TTL Timestamp |
 
 ### Composite Indexes (`firestore.indexes.json`)
 - `medicalRecords`: `(patientUid ASC, createdAt DESC)` and `(patientUid ASC, category ASC, createdAt DESC)`
+- `doctorDirectory`: `(status ASC, fullName ASC)`
 - `doctors`: `(status ASC, createdAt DESC)`
 - `patientConsents`: `(patientUid ASC, createdAt DESC)`, `(doctorUid ASC, status ASC)`, and `(doctorUid ASC, status ASC, createdAt DESC)`
 - `auditLogs`: `(eventType ASC, timestamp DESC)`, `(doctorUid ASC, timestamp DESC)`, and `(patientUid ASC, timestamp DESC)`
 
 ### Server-Side Cursor Pagination (`functions/src/lib/pagination.js`)
-Bounded (`limit` 1..100) document-ID cursor pagination via `startAfter(cursorSnap)` (with server-side ownership and filter validation; rejects invalid/cross-tenant/cross-filter cursors with `400 invalid_cursor`) is enforced on `/admin/verification-requests`, `/admin/audit-logs`, `/audit/me`, `/consents/patient`, `/doctor/patients`, and `/doctor/patients/:patientUid/records`. Patient direct SDK `getMedicalRecords` enforces `limit(100)`.
+Bounded (`limit` 1..100) document-ID cursor pagination via `startAfter(cursorSnap)` (with server-side ownership and filter validation; rejects invalid/cross-tenant/cross-filter cursors with `400 invalid_cursor`) is enforced on `/admin/verification-requests`, `/admin/audit-logs`, `/audit/me`, `/consents/patient`, `/doctors/verified` (bounded scan ordered by `fullName asc`), `/doctor/patients` (bounded scan skipping expired/missing consents so intermediate pages are not empty), and `/doctor/patients/:patientUid/records` (`categories` indexed query and `records` globally sorted `createdAt desc`). Patient direct SDK `getMedicalRecordsPage` enforces `startAfter` + `limit(pageSize + 1)` (max `100`) with `"Load More"` UI controls across all portals.
 
 ## 5. Out-of-Band Administrator Lifecycle (`functions/scripts/bootstrapAdmin.js`)
 
@@ -90,7 +94,7 @@ npm.cmd --prefix frontend run dev -- --host 127.0.0.1 --port 5173 --strictPort
 1. **Firebase Blaze plan** with budget alerts (required for Cloud Functions Gen 2 deployment and private Cloud Storage).
 2. **Private Cloud Storage** (`storage.rules`) for encrypted doctor license uploads & patient report uploads.
 3. **External regulatory verification registry** integration (current doctor credentials are self-reported metadata verified manually by admins).
-4. **Production Firebase App Check** provider registration (reCAPTCHA Enterprise) and frontend `initializeAppCheck` initialization.
-5. **Distributed edge rate limiting** (Cloud Armor / API Gateway / Redis-backed shared store).
-6. **Production `ALLOWED_ORIGINS`** (`https://` exact origins only) and real SMTP email verification UX.
+4. **Production Firebase App Check site key** (`VITE_RECAPTCHA_ENTERPRISE_SITE_KEY` registered in Firebase App Check console — frontend integration is ready, key provisioning remains external).
+5. **Edge DDoS rate limiting & Firestore TTL policy** (Firestore transactional rate-limit store is active across all authenticated routes; enable TTL policy on `rateLimits.expireAt` and add Cloud Armor / API Gateway for unauthenticated DDoS).
+6. **Production `ALLOWED_ORIGINS`** (`https://` exact origins only) and real SMTP email verification delivery/templates.
 7. **Dependency & runtime alignment:** Planned breaking upgrade from `firebase-admin@13.10.0` / `firebase-functions@6.6.0` (resolving transitive `uuid <11.1.1`), Node 22 parity, and JDK `>= 25` for `firebase-tools@16`.

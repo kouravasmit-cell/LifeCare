@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 
 import { useAuth } from '../../hooks/useAuth';
+import { EmailVerificationBanner } from '../auth/EmailVerificationBanner';
 
 const ADMIN_NAV_ITEMS = [
   { to: '/admin', label: 'Admin Overview', icon: '⌂', end: true },
@@ -92,6 +93,7 @@ export function AdminLayout() {
         )}
 
         <div className="dashboard-content">
+          <EmailVerificationBanner />
           <Outlet />
         </div>
         <footer className="dashboard-footer">

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 
 import { useAuth } from '../../hooks/useAuth';
+import { EmailVerificationBanner } from '../auth/EmailVerificationBanner';
 
 const DOCTOR_NAV_ITEMS = [
   { to: '/doctor', label: 'Doctor Overview', icon: '⌂', end: true },
@@ -97,6 +98,7 @@ export function DoctorLayout() {
         )}
 
         <div className="dashboard-content">
+          <EmailVerificationBanner />
           <Outlet />
         </div>
         <footer className="dashboard-footer">

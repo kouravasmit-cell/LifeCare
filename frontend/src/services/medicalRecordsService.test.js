@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   where: vi.fn(),
   orderBy: vi.fn(),
   limit: vi.fn(),
+  startAfter: vi.fn(),
   serverTimestamp: vi.fn(() => ({ __serverTimestamp: true })),
 }));
 
@@ -24,6 +25,7 @@ vi.mock('firebase/firestore', () => ({
   where: mocks.where,
   orderBy: mocks.orderBy,
   limit: mocks.limit,
+  startAfter: mocks.startAfter,
   serverTimestamp: mocks.serverTimestamp,
 }));
 
@@ -31,6 +33,7 @@ import {
   addMedicalRecord,
   getMedicalRecordErrorMessage,
   getMedicalRecords,
+  getMedicalRecordsPage,
   MEDICAL_RECORD_CATEGORIES,
   validateMedicalRecordInput,
 } from './medicalRecordsService';
@@ -62,6 +65,8 @@ describe('medicalRecordsService', () => {
     mocks.orderBy.mockImplementation((...args) => ({ op: 'orderBy', args }));
     mocks.limit.mockReset();
     mocks.limit.mockImplementation((...args) => ({ op: 'limit', args }));
+    mocks.startAfter.mockReset();
+    mocks.startAfter.mockImplementation((...args) => ({ op: 'startAfter', args }));
     mocks.serverTimestamp.mockClear();
   });
 
@@ -317,6 +322,30 @@ describe('medicalRecordsService', () => {
           verificationStatus: 'unverified',
         },
       ]);
+    });
+
+    it('paginates with limit + 1 and startAfter cursor in getMedicalRecordsPage', async () => {
+      const doc1 = { id: 'rec-1', data: () => ({ patientUid: 'uid-p', title: 'R1' }) };
+      const doc2 = { id: 'rec-2', data: () => ({ patientUid: 'uid-p', title: 'R2' }) };
+      const doc3 = { id: 'rec-3', data: () => ({ patientUid: 'uid-p', title: 'R3' }) };
+      mocks.getDocs
+        .mockResolvedValueOnce({ docs: [doc1, doc2, doc3] })
+        .mockResolvedValueOnce({ docs: [doc3] });
+
+      const page1 = await getMedicalRecordsPage({ uid: 'uid-p' }, { pageSize: 2 });
+      expect(mocks.limit).toHaveBeenCalledWith(3);
+      expect(page1.records.map((r) => r.id)).toEqual(['rec-1', 'rec-2']);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.lastDoc).toBe(doc2);
+
+      const page2 = await getMedicalRecordsPage(
+        { uid: 'uid-p' },
+        { pageSize: 2, cursorDoc: page1.lastDoc },
+      );
+      expect(mocks.startAfter).toHaveBeenCalledWith(doc2);
+      expect(page2.records.map((r) => r.id)).toEqual(['rec-3']);
+      expect(page2.hasMore).toBe(false);
+      expect(page2.lastDoc).toBeNull();
     });
   });
 

@@ -1,19 +1,7 @@
 'use strict';
 
-const { isLocalDevEnvironment } = require('../lib/cors');
+const { isAppCheckRequired } = require('../lib/env');
 const { HttpError } = require('../lib/errors');
-
-function isAppCheckRequired(env = process.env) {
-  if (env.REQUIRE_APP_CHECK === 'true') {
-    return true;
-  }
-  if (env.REQUIRE_APP_CHECK === 'false') {
-    return false;
-  }
-  // Fail closed in production by default; stay non-blocking only in local
-  // emulator/dev/test runs unless explicitly enabled.
-  return !isLocalDevEnvironment(env);
-}
 
 function createRequireAppCheck(appCheck, env = process.env) {
   const required = isAppCheckRequired(env);

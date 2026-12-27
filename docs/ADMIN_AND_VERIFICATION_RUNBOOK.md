@@ -45,10 +45,10 @@ node scripts/bootstrapAdmin.js --uid <AUTH_UID> --confirm-admin-bootstrap
 ```
 
 Exact transitions:
-1. Check Auth user & reject `ROLE_CONFLICT` if the account already has `role: "doctor"` or a `doctors/{uid}` profile; acquire transactional lock (`status = "pending_activation"`, `generation += 1`, `lock` set). Skips idempotently only when `customClaims.role === "admin"` **and** `admins/{uid}.status === "active"` **and** `lock === null`.
+1. Check Auth user & reject `ROLE_CONFLICT` if the account already has `role: "doctor"` or a `doctors/{uid}` profile; acquire transactional lock (`status = "pending_activation"`, `generation += 1`, `lock` set). Skips idempotently only when `customClaims.role === "admin"` **and** `admins/{uid}.status === "active"` **and** `Number.isInteger(admins/{uid}.activeGeneration)` **and** `customClaims.adminGen === admins/{uid}.activeGeneration` **and** `lock === null`.
 2. Write `ADMIN_BOOTSTRAP_INITIATED`. On failure: move to `status = "failed"` (lock held, `reconciliationRequired = true`), attempt `ADMIN_BOOTSTRAP_FAILED` (`initiated_audit`), abort without modifying claims.
-3. Verify lock ownership, **re-read live Auth claims** (preventing stale pre-lock snapshots from overwriting newer unrelated claims or bypassing doctor role conflict), then set `role: "admin"` preserving unrelated claims. On failure: move to `status = "failed"` (lock held), attempt `ADMIN_BOOTSTRAP_FAILED` (`set_custom_claims`).
-4. Verify lock ownership, then call `auth.revokeRefreshTokens(uid)`. On failure: run rollback (Section 6) and write `ADMIN_BOOTSTRAP_FAILED` (`revoke_refresh_tokens`).
+3. Verify lock ownership, **re-read live Auth claims** (preventing stale pre-lock snapshots from overwriting newer unrelated claims or bypassing doctor role conflict), then set `role: "admin"` and `adminGen: generation` preserving unrelated claims. On failure (`ownership_stale_pre_claim`, `pre_claim_check`, or `set_custom_claims`): move to `status = "failed"` for non-stale errors (lock held), attempt `ADMIN_BOOTSTRAP_FAILED`.
+4. Verify lock ownership (emitting `ADMIN_BOOTSTRAP_FAILED` on `ownership_stale_post_claim` / `ownership_stale_pre_revoke`), then call `auth.revokeRefreshTokens(uid)`. On failure: run rollback (Section 6) and write `ADMIN_BOOTSTRAP_FAILED` (`revoke_refresh_tokens`).
 5. Write `ADMIN_BOOTSTRAP_COMPLETED`. On failure: run rollback (Section 6) and write `ADMIN_BOOTSTRAP_FAILED` (`completion_audit`).
 6. Verify lock ownership, set `status = "active"`, and release `lock = null` atomically. On `STALE_OPERATION`: abort without touching Auth or overwriting the newer operation. On Firestore error: run rollback (Section 6) and write `ADMIN_BOOTSTRAP_FAILED` (`activate_admin_status`).
 
@@ -62,11 +62,11 @@ node scripts/bootstrapAdmin.js --uid <AUTH_UID> --revoke --confirm-admin-bootstr
 ```
 
 Exact transitions:
-1. Acquire transactional lock and set `status = "pending_revocation"` **first** (immediately blocking old admin ID tokens at `/admin/*` even if `revokeRefreshTokens` later fails). Skips idempotently only when `customClaims.role !== "admin"` **and** (`admins/{uid}` absent or `status === "revoked"`) **and** `lock === null`.
+1. Acquire transactional lock and set `status = "pending_revocation"` and `activeGeneration = null` **first** (immediately blocking old admin ID tokens at `/admin/*` even if `revokeRefreshTokens` later fails). Skips idempotently only when `customClaims.role !== "admin"` **and** `customClaims.adminGen === undefined` **and** (`admins/{uid}` absent or `status === "revoked"`) **and** `lock === null`.
    - If another operation holds the lock (`LOCK_CONFLICT`), exits immediately **without touching Auth**.
    - If the initial Firestore `pending_revocation` write fails due to a Firestore outage, follows Section 5.
 2. Write `ADMIN_REVOKE_INITIATED`. On failure: keep `status = "pending_revocation"` + lock held, attempt `ADMIN_REVOKE_FAILED` (`initiated_audit`).
-3. Verify ownership, **re-read live Auth claims** (preventing a stale pre-lock snapshot from skipping `role: "admin"` removal), and if `role === "admin"`, delete **only** `role` (preserving unrelated claims). On failure: keep `pending_revocation` + lock held, attempt `ADMIN_REVOKE_FAILED` (`remove_custom_claims`).
+3. Verify ownership, **re-read live Auth claims** (preventing a stale pre-lock snapshot from skipping `role: "admin"` or `adminGen` removal), and delete `role` and `adminGen` (preserving unrelated claims). On failure: keep `pending_revocation` + lock held, attempt `ADMIN_REVOKE_FAILED` (`ownership_stale_pre_claim`, `pre_claim_check`, or `remove_custom_claims`).
 4. Verify ownership and call `auth.revokeRefreshTokens(uid)`. On failure: keep `pending_revocation` + lock held (old tokens stay blocked at `/admin/*`), attempt `ADMIN_REVOKE_FAILED` (`revoke_refresh_tokens`).
 5. Write `ADMIN_REVOKED`. On failure: keep `pending_revocation` + lock held, attempt `ADMIN_REVOKE_FAILED` (`completion_audit`).
 6. Verify ownership, set `status = "revoked"`, and release `lock = null` atomically. On failure: keep `pending_revocation` + lock held, attempt `ADMIN_REVOKE_FAILED` (`finalize_admin_status`).
@@ -76,7 +76,7 @@ Exact transitions:
 ## 5. Initial Revoke Status-Write Failure
 
 If acquiring the lock / writing `pending_revocation` fails due to a Firestore error (not `LOCK_CONFLICT`), the script **does not silently exit**. It independently attempts:
-1. Removing **only** the `role` claim (preserving unrelated claims).
+1. Removing `role` and `adminGen` claims (preserving unrelated claims).
 2. Calling `auth.revokeRefreshTokens(uid)`.
 3. If either Auth safeguard fails, disabling the Firebase account with `auth.updateUser(uid, { disabled: true })` as an emergency session gate.
 4. Writing `ADMIN_REVOKE_FAILED` (`failureStage` lists all failed stages, plus boolean `safeguards: { statusWritten, claimRemoved, tokensRevoked, accountDisabled, auditWritten }`).
@@ -93,7 +93,7 @@ If acquiring the lock / writing `pending_revocation` fails due to a Firestore er
 When grant steps 4, 5, or 6 fail (for non-stale errors):
 1. Transactionally verify ownership and transition `status = "failed"` (keeping `lock` held, `reconciliationRequired = true`). If ownership was lost (`STALE_OPERATION`), abort immediately **without touching Auth**.
 2. Write `ADMIN_ROLLBACK_INITIATED`. **If this audit write fails, rollback CANNOT be confirmed as successful** even if Auth claim restoration and token revocation both succeed.
-3. Verify ownership and attempt to restore `previousClaims` (preserving unrelated claims and **stripping `role: "admin"`** if present so a rolled-back `"revoked"` account never retains an admin claim).
+3. Verify ownership and attempt to restore `previousClaims` (preserving unrelated claims and **stripping both `role: "admin"` and `adminGen`** if present so a rolled-back `"revoked"` account never retains an admin claim or fencing token).
 4. Verify ownership and attempt `auth.revokeRefreshTokens(uid)`.
 5. Confirm rollback **only if** `ADMIN_ROLLBACK_INITIATED`, claim restoration, token revocation, `ADMIN_ROLLBACK_COMPLETED`, **and** final `status = "revoked"` / lock release **all** succeed.
 6. Otherwise keep `status = "failed"`, `reconciliationRequired = true`, `lock` held, attempt `ADMIN_ROLLBACK_FAILED` with exact `failureStage`, and return `confirmed: false` with a `CRITICAL` reconciliation error.
@@ -102,7 +102,7 @@ When grant steps 4, 5, or 6 fail (for non-stale errors):
 
 ## 7. Lock Recovery & Emergency Manual Reconciliation
 
-Only run after inspecting the UID's live Firebase Auth claims (`auth.getUser(uid)`), `tokensValidAfterTime`, Firestore `admins/{uid}` (`status`, `lock.operationId`, `generation`, `failureStage`), and `auditLogs` (`targetUid`, `correlationId`):
+Only run after inspecting the UID's live Firebase Auth claims (`auth.getUser(uid)`), `tokensValidAfterTime`, Firestore `admins/{uid}` (`status`, `lock.operationId`, `generation`, `activeGeneration`, `failureStage`), and `auditLogs` (`targetUid`, `correlationId`):
 
 ```powershell
 cd C:\Users\asmit\LifeCare\functions
@@ -124,6 +124,11 @@ node scripts/bootstrapAdmin.js --uid <AUTH_UID> --release-lock --expected-operat
 - `ADMIN_REVOKE_INITIATED`, `ADMIN_REVOKED`, `ADMIN_REVOKE_FAILED`
 - `ADMIN_ROLLBACK_INITIATED`, `ADMIN_ROLLBACK_COMPLETED`, `ADMIN_ROLLBACK_FAILED`
 - `ADMIN_ACTION` (used with `operation: "ADMIN_LOCK_RECOVERY"` for manual lock recovery)
+- `AUTH_CLAIM_SYNC_FAILED` (non-PHI reconciliation event when post-commit doctor claim sync or refresh-token revocation fails; paired with `claimSyncPending` / `tokenRevokePending` / `reconciliationRequired: true` and monotonic `authSyncVersion` on `doctors/{uid}`)
+- `AUTH_CLAIM_SYNC_RECOVERED` (non-PHI event logged when pending doctor Auth flags are cleared via `POST /admin/doctors/:doctorUid/sync-auth`, `registerDoctor` pending retry, or `decideDoctorVerification` — never emitted when a stale `authSyncVersion` check skips reconciliation)
+
+### Recovering Pending Doctor Auth Synchronization
+If `/admin/verifications` displays **Auth sync reconciliation required** (`claimSyncPending` or `tokenRevokePending`), click **Retry Auth Sync** (calls `POST /admin/doctors/:doctorUid/sync-auth`). The endpoint is admin-only, idempotent (returns `alreadySynced: true` with no extra `revokeRefreshTokens` or audit log when already synchronized), preserves unrelated custom claims, uses monotonic `authSyncVersion` checks so concurrent transitions never overwrite newer claims/flags, never alters the doctor's Firestore verification status, clears pending flags **only** after claim sync and required token revocation succeed, and logs `AUTH_CLAIM_SYNC_RECOVERED` (or `AUTH_CLAIM_SYNC_FAILED` + `503` on continued failure).
 
 Every event stores `eventId`, `eventType`, `actorUid`, `actorRole`, `targetUid`, `operation`, `failureStage`, `reconciliationRequired`, optional boolean `safeguards`, `result`, `reasonCode`, `correlationId`, and server `timestamp`. Tokens, secrets, and credentials are never logged.
 
@@ -145,19 +150,22 @@ Backend CORS is enforced in Express via [cors.js](../functions/src/lib/cors.js);
 - Requests without an `Origin` header (server-to-server, CLI, same-origin) remain allowed.
 
 ### Email Verification (`REQUIRE_EMAIL_VERIFICATION`)
-- Defaults to **`true`** (fail-closed) outside local emulator/dev/test mode.
-- Enforced server-side (`403 email_not_verified`) on `POST /doctors/register`, `POST /doctors/me/resubmit`, `POST /consents`, `GET /doctor/patients`, `GET /doctor/patients/:patientUid/records`, and all `/admin/*` endpoints. `POST /consents/:consentId/revoke` remains allowed for unverified accounts so patients can always revoke access.
-- After verifying email, users must refresh their session (`getIdToken(true)` or sign out/in) so the new ID token carries `email_verified: true`.
+- Defaults to **`true`** (fail-closed) outside local emulator/dev/test mode. Hosted Cloud Run / Cloud Functions Gen 2 markers (`K_CONFIGURATION`, `GAE_ENV`, or `K_SERVICE`/`K_REVISION`/`FUNCTION_TARGET` without `FUNCTIONS_EMULATOR="true"`) override leaked `NODE_ENV=development` values so all three gates stay fail-closed in cloud deployments.
+- Enforced server-side (`403 email_not_verified`) on `POST /doctors/register`, `POST /doctors/me/resubmit`, `PATCH /doctors/me`, `POST /consents`, `GET /doctor/patients`, `GET /doctor/patients/:patientUid/records`, and all `/admin/*` endpoints. `POST /consents/:consentId/revoke` remains allowed for unverified accounts so patients can always revoke access. `rejected` and `suspended` doctors are also denied `PATCH /doctors/me` (`403 profile_update_forbidden`).
+- The frontend displays `<EmailVerificationBanner />` inside Patient, Doctor, and Admin portals when `emailVerified === false`, providing resend (`sendEmailVerification`) and session refresh (`reload()` + `getIdTokenResult(true)`) controls.
 - Temporary legacy migration override: set `REQUIRE_EMAIL_VERIFICATION=false` only during a documented transition window, never permanently.
 
 ### Firebase App Check (`REQUIRE_APP_CHECK`)
 - Defaults to **`true`** (fail-closed) outside local emulator/dev/test mode (`/health` remains exempt).
 - Requires the `X-Firebase-AppCheck` header verified via `firebase-admin/app-check` `getAppCheck().verifyToken(...)`. Returns `401` if missing/invalid, or `503` if verifier is unavailable.
-- **Launch prerequisite:** Register a web provider (reCAPTCHA Enterprise) in Firebase Console, initialize `firebase/app-check` in `frontend/src/firebase/firebase.js`, and configure debug tokens for staging before deploying.
+- The React frontend initializes `ReCaptchaEnterpriseProvider` in `frontend/src/firebase/firebase.js` whenever `VITE_RECAPTCHA_ENTERPRISE_SITE_KEY` is configured (debug tokens strictly stripped outside `import.meta.env.DEV`), attaches `X-Firebase-AppCheck` in `apiClient.js`, retries once with `forceRefresh: true` on `app_check_invalid`, and never signs out valid Auth sessions on App Check errors.
+- **Launch prerequisite:** Register the web app in Firebase App Check (reCAPTCHA Enterprise) and supply `VITE_RECAPTCHA_ENTERPRISE_SITE_KEY` before deploying; otherwise production rejects non-`/health` traffic fail-closed with `401 app_check_required`.
 
 ### Distributed Rate Limiting
-- [rateLimit.js](../functions/src/middleware/rateLimit.js) defines an injectable shared-store interface returning HTTP `429` + `Retry-After` (and fail-closed `503` on store failure).
-- `functions/index.js` intentionally does **not** attach an in-memory map (ineffective across Cloud Functions `maxInstances: 10`). Configure Cloud Armor / API Gateway or inject a Redis/Memorystore-backed store before production launch.
+- [functions/index.js](../functions/index.js) wires `createFirestoreRateLimitStore` ([rateLimit.js](../functions/src/middleware/rateLimit.js)) across **all** authenticated routes (including `GET /doctors/verified`, `GET /doctors/me`, `PATCH /doctors/me`, `GET /consents/patient`, and `GET /audit/me`), with dedicated buckets separating `consent_revoke` from `consent_write` and `admin_read` from `admin_action`, using Firestore transactions, SHA-256 hashed bucket IDs under server-only `rateLimits/{bucketId}`, `expireAt` Timestamps, `HTTP 429` + `Retry-After`, and fail-closed `503` on store outage (including when no store is configured in hosted cloud environments).
+- **Startup override warnings:** `logCloudSecurityOverrideWarnings` logs explicit warnings at startup if `isHostedCloudEnvironment` is `true` and `REQUIRE_APP_CHECK=false`, `REQUIRE_EMAIL_VERIFICATION=false`, or `ALLOWED_ORIGINS` is unset. Never leave these overrides enabled in production.
+- **Launch prerequisite:** Enable a **Firestore TTL policy** on `rateLimits.expireAt` in GCP Console, and configure **Cloud Armor / API Gateway** (or Memorystore Redis) at the edge for high-volume unauthenticated DDoS protection. Contended transactions (`ABORTED`) fail closed with `503` and `Retry-After: 1`.
+- See [PRODUCTION_READINESS_CHECKLIST.md](PRODUCTION_READINESS_CHECKLIST.md) and [DEPLOYMENT_RUNBOOK.md](DEPLOYMENT_RUNBOOK.md) for the complete pre-launch checklist and future deployment commands.
 
 ---
 

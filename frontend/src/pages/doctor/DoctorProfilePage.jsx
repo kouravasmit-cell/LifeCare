@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { useAuth } from '../../hooks/useAuth';
 import {
@@ -18,13 +18,38 @@ export function DoctorProfilePage() {
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const actionVersionRef = useRef(0);
+  const activeUidRef = useRef(currentUser?.uid || null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    activeUidRef.current = currentUser?.uid || null;
+  }, [currentUser]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      actionVersionRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
+    const reqUid = currentUser?.uid || null;
     async function load() {
       try {
+        setLoading(true);
+        setDoctor(null);
+        setDraft({
+          phoneNumber: '',
+          specialization: '',
+          clinicName: '',
+        });
+        setMessage('');
+        setError('');
         const res = await getMyDoctorProfile(currentUser);
-        if (!active) return;
+        if (!active || !isMountedRef.current || activeUidRef.current !== reqUid) return;
         setDoctor(res.doctor);
         setDraft({
           phoneNumber: res.doctor.phoneNumber || '',
@@ -32,9 +57,14 @@ export function DoctorProfilePage() {
           clinicName: res.doctor.clinicName || '',
         });
       } catch (err) {
-        if (active) setError(err.message);
+        if (active && isMountedRef.current && activeUidRef.current === reqUid) {
+          setDoctor(null);
+          setError(err.message);
+        }
       } finally {
-        if (active) setLoading(false);
+        if (active && isMountedRef.current && activeUidRef.current === reqUid) {
+          setLoading(false);
+        }
       }
     }
     load();
@@ -45,19 +75,47 @@ export function DoctorProfilePage() {
 
   async function handleSave(event) {
     event.preventDefault();
+    if (doctor?.status === 'rejected' || doctor?.status === 'suspended') {
+      setError('Rejected or suspended doctor accounts cannot update profile details.');
+      return;
+    }
+    const actionVersion = ++actionVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     setMessage('');
     setError('');
     try {
       setSaving(true);
       const res = await updateMyDoctorProfile(currentUser, draft);
+      if (
+        !isMountedRef.current ||
+        actionVersionRef.current !== actionVersion ||
+        activeUidRef.current !== reqUid
+      ) {
+        return;
+      }
       setDoctor(res.doctor);
       setMessage('Doctor profile updated.');
     } catch (err) {
-      setError(err.message);
+      if (
+        isMountedRef.current &&
+        actionVersionRef.current === actionVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setError(err.message);
+      }
     } finally {
-      setSaving(false);
+      if (
+        isMountedRef.current &&
+        actionVersionRef.current === actionVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setSaving(false);
+      }
     }
   }
+
+  const profileLocked =
+    doctor?.status === 'rejected' || doctor?.status === 'suspended';
 
   if (loading) {
     return <p className="records-loading">Loading doctor profile...</p>;
@@ -88,6 +146,14 @@ export function DoctorProfilePage() {
 
       {doctor && (
         <form className="record-form" onSubmit={handleSave}>
+          {profileLocked && (
+            <p className="records-notice" role="note">
+              Profile editing is locked while your account is {doctor.status}.
+              {doctor.status === 'rejected'
+                ? ' Use the Verification page to resubmit updated credentials.'
+                : ' Contact an administrator for review.'}
+            </p>
+          )}
           <label>
             Registration Number (read-only)
             <input value={doctor.registrationNumber} disabled />
@@ -104,6 +170,7 @@ export function DoctorProfilePage() {
                 setDraft((d) => ({ ...d, phoneNumber: e.target.value }))
               }
               maxLength={20}
+              disabled={profileLocked || saving}
               required
             />
           </label>
@@ -115,6 +182,7 @@ export function DoctorProfilePage() {
                 setDraft((d) => ({ ...d, specialization: e.target.value }))
               }
               maxLength={100}
+              disabled={profileLocked || saving}
               required
             />
           </label>
@@ -126,10 +194,11 @@ export function DoctorProfilePage() {
                 setDraft((d) => ({ ...d, clinicName: e.target.value }))
               }
               maxLength={150}
+              disabled={profileLocked || saving}
               required
             />
           </label>
-          <button type="submit" disabled={saving}>
+          <button type="submit" disabled={profileLocked || saving}>
             {saving ? 'Saving...' : 'Save Changes'}
           </button>
         </form>

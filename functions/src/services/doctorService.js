@@ -9,15 +9,18 @@ const {
   ROLES,
 } = require('../lib/constants');
 const { HttpError } = require('../lib/errors');
-const { writeAuditLogInTransaction } = require('../lib/audit');
+const { writeAuditLog, writeAuditLogInTransaction } = require('../lib/audit');
+const { resolveCursorSnapshot } = require('../lib/pagination');
 const {
   validateDoctorProfileUpdateInput,
   validateDoctorRegistrationInput,
   timestampToIso,
 } = require('../lib/validation');
 
-function sanitizeDoctorProfile(doc) {
-  return {
+const MAX_DIRECTORY_SCAN_BATCHES = 5;
+
+function sanitizeDoctorProfile(doc, { includeReconciliation = false } = {}) {
+  const base = {
     uid: doc.uid,
     fullName: doc.fullName,
     email: doc.email,
@@ -40,16 +43,25 @@ function sanitizeDoctorProfile(doc) {
     createdAt: timestampToIso(doc.createdAt),
     updatedAt: timestampToIso(doc.updatedAt),
   };
+  if (includeReconciliation) {
+    base.reconciliationRequired = Boolean(doc.reconciliationRequired);
+    base.claimSyncPending = Boolean(doc.claimSyncPending);
+    base.tokenRevokePending = Boolean(doc.tokenRevokePending);
+    base.failureStage = doc.failureStage || null;
+  }
+  return base;
 }
 
 function sanitizeDirectoryEntry(doc) {
   return {
-    doctorUid: doc.doctorUid,
-    fullName: doc.fullName,
-    specialization: doc.specialization,
-    clinicName: doc.clinicName,
-    issuingCouncil: doc.issuingCouncil,
-    status: doc.status,
+    doctorUid: String(doc?.doctorUid || ''),
+    fullName: typeof doc?.fullName === 'string' ? doc.fullName : '',
+    specialization:
+      typeof doc?.specialization === 'string' ? doc.specialization : '',
+    clinicName: typeof doc?.clinicName === 'string' ? doc.clinicName : '',
+    issuingCouncil:
+      typeof doc?.issuingCouncil === 'string' ? doc.issuingCouncil : '',
+    status: String(doc?.status || ''),
   };
 }
 
@@ -61,6 +73,113 @@ async function setDoctorClaimsPreservingUnrelated(auth, uid, doctorStatus) {
     role: ROLES.DOCTOR,
     doctorStatus,
   });
+}
+
+async function recordDoctorClaimSyncFailure(
+  { db, FieldValue },
+  { uid, operation, correlationId, expectedStatus, expectedSyncVersion },
+) {
+  try {
+    await db.runTransaction(async (tx) => {
+      const doctorRef = db.collection(COLLECTIONS.DOCTORS).doc(uid);
+      const snap = await tx.get(doctorRef);
+      if (!snap.exists) return;
+      const latest = snap.data();
+      if (expectedStatus && latest.status !== expectedStatus) return;
+      if (
+        expectedSyncVersion !== undefined &&
+        (Number.isInteger(latest.authSyncVersion) ? latest.authSyncVersion : 0) !==
+          expectedSyncVersion
+      ) {
+        return;
+      }
+      const nextStages = new Set(
+        typeof latest.failureStage === 'string' && latest.failureStage
+          ? latest.failureStage.split(',').filter(Boolean)
+          : [],
+      );
+      nextStages.add('set_custom_claims');
+      if (latest.tokenRevokePending) {
+        nextStages.add('revoke_refresh_tokens');
+      }
+      tx.update(doctorRef, {
+        claimSyncPending: true,
+        tokenRevokePending: Boolean(latest.tokenRevokePending),
+        reconciliationRequired: true,
+        failureStage: [...nextStages].join(','),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    });
+  } catch {
+    // Keep original 503 error response even if flag update fails.
+  }
+  try {
+    await writeAuditLog(db, FieldValue, {
+      eventType: AUDIT_EVENT_TYPES.AUTH_CLAIM_SYNC_FAILED,
+      actorUid: uid,
+      actorRole: ROLES.DOCTOR,
+      targetUid: uid,
+      doctorUid: uid,
+      operation,
+      failureStage: 'set_custom_claims',
+      reconciliationRequired: true,
+      safeguards: { claimUpdated: false },
+      result: 'failed',
+      reasonCode: 'CLAIM_SYNC_FAILED',
+      correlationId,
+    });
+  } catch {
+    // Never mask reconciliationRequired error with audit failure.
+  }
+}
+
+async function clearClaimSyncPendingIfCurrent(
+  { db, FieldValue },
+  { uid, expectedStatus, expectedSyncVersion, actorUid, actorRole, operation, correlationId },
+) {
+  let cleared = false;
+  await db.runTransaction(async (tx) => {
+    const doctorRef = db.collection(COLLECTIONS.DOCTORS).doc(uid);
+    const snap = await tx.get(doctorRef);
+    if (!snap.exists) return;
+    const latest = snap.data();
+    if (latest.status !== expectedStatus) return;
+    const currentSyncVersion = Number.isInteger(latest.authSyncVersion)
+      ? latest.authSyncVersion
+      : 0;
+    if (
+      expectedSyncVersion !== undefined &&
+      currentSyncVersion !== expectedSyncVersion
+    ) {
+      return;
+    }
+    if (!latest.claimSyncPending) return;
+    const stillNeedsRevoke = Boolean(latest.tokenRevokePending);
+    tx.update(doctorRef, {
+      claimSyncPending: false,
+      reconciliationRequired: stillNeedsRevoke,
+      failureStage: stillNeedsRevoke ? 'revoke_refresh_tokens' : null,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    if (!stillNeedsRevoke) {
+      writeAuditLogInTransaction(tx, db, FieldValue, {
+        eventType: AUDIT_EVENT_TYPES.AUTH_CLAIM_SYNC_RECOVERED,
+        actorUid,
+        actorRole,
+        targetUid: uid,
+        doctorUid: uid,
+        operation,
+        failureStage: null,
+        reconciliationRequired: false,
+        safeguards: { claimUpdated: true, tokensRevoked: false },
+        result: 'allowed',
+        reasonCode: 'CLAIM_SYNC_RECOVERED',
+        correlationId,
+      });
+    }
+    cleared = true;
+  });
+  return cleared;
 }
 
 async function registerDoctor({ auth, db, FieldValue }, user, body, correlationId) {
@@ -76,7 +195,9 @@ async function registerDoctor({ auth, db, FieldValue }, user, body, correlationI
     );
   }
 
-  const requestId = randomUUID();
+  let requestId = randomUUID();
+  let repairingClaimSync = false;
+  let opSyncVersion = 1;
 
   await db.runTransaction(async (tx) => {
     const patientRef = db.collection(COLLECTIONS.USERS).doc(doctorUid);
@@ -106,6 +227,21 @@ async function registerDoctor({ auth, db, FieldValue }, user, body, correlationI
     }
 
     if (doctorSnap.exists) {
+      const existing = doctorSnap.data();
+      // Self-heal only when a prior post-commit Auth claim sync failed for this
+      // exact pending doctor account; never alter status or duplicate audit rows.
+      if (
+        existing?.claimSyncPending === true &&
+        existing?.role === ROLES.DOCTOR &&
+        existing?.status === DOCTOR_STATUSES.PENDING
+      ) {
+        repairingClaimSync = true;
+        requestId = existing.latestRequestId || requestId;
+        opSyncVersion = Number.isInteger(existing.authSyncVersion)
+          ? existing.authSyncVersion
+          : 0;
+        return;
+      }
       throw new HttpError(
         409,
         'already_registered',
@@ -117,6 +253,7 @@ async function registerDoctor({ auth, db, FieldValue }, user, body, correlationI
     const doctorDoc = {
       uid: doctorUid,
       role: ROLES.DOCTOR,
+      authSyncVersion: opSyncVersion,
       fullName: input.fullName,
       email,
       phoneNumber: input.phoneNumber,
@@ -186,16 +323,74 @@ async function registerDoctor({ auth, db, FieldValue }, user, body, correlationI
   });
 
   // Always start in pending status — never verified via registration.
-  await setDoctorClaimsPreservingUnrelated(
-    auth,
-    doctorUid,
-    DOCTOR_STATUSES.PENDING,
-  );
+  // On self-heal retry, re-check persisted status & authSyncVersion first so a
+  // concurrent admin transition cannot be overwritten back to "pending".
+  const latestBeforeClaim = await db
+    .collection(COLLECTIONS.DOCTORS)
+    .doc(doctorUid)
+    .get();
+  const latestBeforeData = latestBeforeClaim.exists
+    ? latestBeforeClaim.data()
+    : null;
+  const stillPendingForSync =
+    latestBeforeData &&
+    latestBeforeData.status === DOCTOR_STATUSES.PENDING &&
+    (Number.isInteger(latestBeforeData.authSyncVersion)
+      ? latestBeforeData.authSyncVersion
+      : 0) === opSyncVersion;
+
+  if (stillPendingForSync) {
+    try {
+      await setDoctorClaimsPreservingUnrelated(
+        auth,
+        doctorUid,
+        DOCTOR_STATUSES.PENDING,
+      );
+    } catch {
+      await recordDoctorClaimSyncFailure(
+        { db, FieldValue },
+        {
+          uid: doctorUid,
+          operation: 'DOCTOR_REGISTER_CLAIM_SYNC',
+          correlationId,
+          expectedStatus: DOCTOR_STATUSES.PENDING,
+          expectedSyncVersion: opSyncVersion,
+        },
+      );
+      throw new HttpError(
+        503,
+        'claim_sync_pending',
+        'Your doctor profile was saved, but role activation could not be completed. Please retry shortly.',
+      );
+    }
+
+    if (repairingClaimSync) {
+      await clearClaimSyncPendingIfCurrent(
+        { db, FieldValue },
+        {
+          uid: doctorUid,
+          expectedStatus: DOCTOR_STATUSES.PENDING,
+          expectedSyncVersion: opSyncVersion,
+          actorUid: doctorUid,
+          actorRole: ROLES.DOCTOR,
+          operation: 'DOCTOR_REGISTER_CLAIM_SYNC',
+          correlationId,
+        },
+      );
+    }
+  } else if (repairingClaimSync) {
+    throw new HttpError(
+      409,
+      'already_registered',
+      'Doctor account status changed while retrying role activation.',
+    );
+  }
 
   const saved = await db.collection(COLLECTIONS.DOCTORS).doc(doctorUid).get();
   return {
     doctor: sanitizeDoctorProfile(saved.data()),
     requestId,
+    repaired: repairingClaimSync,
   };
 }
 
@@ -247,11 +442,46 @@ async function updateMyDoctorProfile({ db, FieldValue }, user, body) {
     }
 
     const current = doctorSnap.data();
+    if (
+      current.status === DOCTOR_STATUSES.REJECTED ||
+      current.status === DOCTOR_STATUSES.SUSPENDED
+    ) {
+      throw new HttpError(
+        403,
+        'profile_update_forbidden',
+        'Rejected or suspended doctor accounts cannot update profile details.',
+      );
+    }
+
+    // Firestore requires all transactional reads before any writes.
+    let pendingReqRef = null;
+    let pendingReqSnap = null;
+    if (current.status === DOCTOR_STATUSES.PENDING && current.latestRequestId) {
+      pendingReqRef = db
+        .collection(COLLECTIONS.VERIFICATION_REQUESTS)
+        .doc(current.latestRequestId);
+      pendingReqSnap = await tx.get(pendingReqRef);
+    }
+
     const now = FieldValue.serverTimestamp();
     tx.update(doctorRef, {
       ...updates,
       updatedAt: now,
     });
+
+    if (
+      pendingReqRef &&
+      pendingReqSnap?.exists &&
+      pendingReqSnap.data()?.doctorUid === user.uid &&
+      pendingReqSnap.data()?.status === DOCTOR_STATUSES.PENDING
+    ) {
+      const reqUpdates = {};
+      if (updates.specialization) reqUpdates.specialization = updates.specialization;
+      if (updates.clinicName) reqUpdates.clinicName = updates.clinicName;
+      if (Object.keys(reqUpdates).length > 0) {
+        tx.update(pendingReqRef, reqUpdates);
+      }
+    }
 
     if (current.status === DOCTOR_STATUSES.VERIFIED) {
       const directoryRef = db
@@ -285,6 +515,7 @@ async function resubmitDoctorVerification(
 ) {
   const input = validateDoctorRegistrationInput(body);
   const requestId = randomUUID();
+  let opSyncVersion = 1;
 
   await db.runTransaction(async (tx) => {
     const doctorRef = db.collection(COLLECTIONS.DOCTORS).doc(user.uid);
@@ -302,8 +533,12 @@ async function resubmitDoctorVerification(
       );
     }
 
+    opSyncVersion =
+      (Number.isInteger(current.authSyncVersion) ? current.authSyncVersion : 0) +
+      1;
     const now = FieldValue.serverTimestamp();
     tx.update(doctorRef, {
+      authSyncVersion: opSyncVersion,
       fullName: input.fullName,
       phoneNumber: input.phoneNumber,
       registrationNumber: input.registrationNumber,
@@ -359,12 +594,52 @@ async function resubmitDoctorVerification(
   });
 
   const latestSnap = await db.collection(COLLECTIONS.DOCTORS).doc(user.uid).get();
-  if (latestSnap.exists && latestSnap.data().status === DOCTOR_STATUSES.PENDING) {
-    await setDoctorClaimsPreservingUnrelated(
-      auth,
-      user.uid,
-      DOCTOR_STATUSES.PENDING,
-    );
+  const latestData = latestSnap.exists ? latestSnap.data() : null;
+  const latestVersion = Number.isInteger(latestData?.authSyncVersion)
+    ? latestData.authSyncVersion
+    : 0;
+  if (
+    latestData &&
+    latestData.status === DOCTOR_STATUSES.PENDING &&
+    latestVersion === opSyncVersion
+  ) {
+    try {
+      await setDoctorClaimsPreservingUnrelated(
+        auth,
+        user.uid,
+        DOCTOR_STATUSES.PENDING,
+      );
+    } catch {
+      await recordDoctorClaimSyncFailure(
+        { db, FieldValue },
+        {
+          uid: user.uid,
+          operation: 'DOCTOR_RESUBMIT_CLAIM_SYNC',
+          correlationId,
+          expectedStatus: DOCTOR_STATUSES.PENDING,
+          expectedSyncVersion: opSyncVersion,
+        },
+      );
+      throw new HttpError(
+        503,
+        'claim_sync_pending',
+        'Your verification request was resubmitted, but session role sync failed. Please sign in again shortly or contact support.',
+      );
+    }
+    if (latestData.claimSyncPending) {
+      await clearClaimSyncPendingIfCurrent(
+        { db, FieldValue },
+        {
+          uid: user.uid,
+          expectedStatus: DOCTOR_STATUSES.PENDING,
+          expectedSyncVersion: opSyncVersion,
+          actorUid: user.uid,
+          actorRole: ROLES.DOCTOR,
+          operation: 'DOCTOR_RESUBMIT_CLAIM_SYNC',
+          correlationId,
+        },
+      );
+    }
   }
 
   return {
@@ -373,26 +648,82 @@ async function resubmitDoctorVerification(
   };
 }
 
-async function listVerifiedDoctors({ db }, { search = '', limit = 50 }) {
-  const snapshot = await db
-    .collection(COLLECTIONS.DOCTOR_DIRECTORY)
-    .where('status', '==', DOCTOR_STATUSES.VERIFIED)
-    .limit(limit)
-    .get();
-
+async function listVerifiedDoctors(
+  { db },
+  { search = '', limit = 50, cursor = null },
+) {
   const needle = typeof search === 'string' ? search.trim().toLowerCase() : '';
-  const doctors = snapshot.docs
-    .map((doc) => sanitizeDirectoryEntry(doc.data()))
-    .filter((doctor) => {
-      if (!needle) return true;
-      return (
-        doctor.fullName.toLowerCase().includes(needle) ||
-        doctor.specialization.toLowerCase().includes(needle) ||
-        doctor.clinicName.toLowerCase().includes(needle)
-      );
-    });
+  const cursorSnap = await resolveCursorSnapshot(
+    db,
+    COLLECTIONS.DOCTOR_DIRECTORY,
+    cursor,
+    (data) => data?.status === DOCTOR_STATUSES.VERIFIED,
+  );
 
-  return { doctors };
+  // Higher minimum scan floor (25..100) minimizes empty intermediate pages when
+  // filtering verified doctors while keeping per-request read cost bounded.
+  // Keeps orderBy('fullName', 'asc') for backward compatibility with existing
+  // directory documents that do not store a normalized lowercase field.
+  const batchSize = Math.min(Math.max(limit * 2, 25), 100);
+  const matches = [];
+  let scanCursorSnap = cursorSnap;
+  let lastScannedSnap = null;
+  let exhausted = false;
+
+  for (let i = 0; i < MAX_DIRECTORY_SCAN_BATCHES; i += 1) {
+    let queryRef = db
+      .collection(COLLECTIONS.DOCTOR_DIRECTORY)
+      .where('status', '==', DOCTOR_STATUSES.VERIFIED)
+      .orderBy('fullName', 'asc');
+    if (scanCursorSnap) {
+      queryRef = queryRef.startAfter(scanCursorSnap);
+    }
+    const snapshot = await queryRef.limit(batchSize).get();
+    if (snapshot.docs.length === 0) {
+      exhausted = true;
+      break;
+    }
+
+    for (const doc of snapshot.docs) {
+      lastScannedSnap = doc;
+      const entry = sanitizeDirectoryEntry(doc.data());
+      const isMatch =
+        !needle ||
+        entry.fullName.toLowerCase().includes(needle) ||
+        entry.specialization.toLowerCase().includes(needle) ||
+        entry.clinicName.toLowerCase().includes(needle);
+      if (isMatch) {
+        matches.push({ doc, entry });
+        if (matches.length > limit) {
+          break;
+        }
+      }
+    }
+
+    if (matches.length > limit) {
+      break;
+    }
+    if (snapshot.docs.length < batchSize) {
+      exhausted = true;
+      break;
+    }
+    scanCursorSnap = snapshot.docs[snapshot.docs.length - 1];
+  }
+
+  if (matches.length > limit) {
+    const pageMatches = matches.slice(0, limit);
+    return {
+      doctors: pageMatches.map((m) => m.entry),
+      nextCursor: pageMatches[pageMatches.length - 1].doc.id,
+      hasMore: true,
+    };
+  }
+
+  return {
+    doctors: matches.map((m) => m.entry),
+    nextCursor: !exhausted && lastScannedSnap ? lastScannedSnap.id : null,
+    hasMore: !exhausted && Boolean(lastScannedSnap),
+  };
 }
 
 module.exports = {

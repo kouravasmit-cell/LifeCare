@@ -13,7 +13,12 @@ export function DoctorPatientsPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const versionRef = useRef(0);
+  const activeUidRef = useRef(currentUser?.uid || null);
   const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    activeUidRef.current = currentUser?.uid || null;
+  }, [currentUser]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -26,29 +31,54 @@ export function DoctorPatientsPage() {
   useEffect(() => {
     let active = true;
     const version = ++versionRef.current;
+    const reqUid = currentUser?.uid || null;
     async function load() {
       if (doctorStatus !== 'verified') {
         setLoading(false);
+        setLoadingMore(false);
         setPatients([]);
         setNextCursor(null);
         setHasMore(false);
+        setError('');
         return;
       }
       try {
         setLoading(true);
+        setLoadingMore(false);
         setError('');
+        setPatients([]);
+        setNextCursor(null);
+        setHasMore(false);
         const res = await listAuthorizedPatients(currentUser);
-        if (active && isMountedRef.current && versionRef.current === version) {
+        if (
+          active &&
+          isMountedRef.current &&
+          versionRef.current === version &&
+          activeUidRef.current === reqUid
+        ) {
           setPatients(res.patients || []);
           setNextCursor(res.nextCursor || null);
           setHasMore(Boolean(res.hasMore && res.nextCursor));
         }
       } catch (err) {
-        if (active && isMountedRef.current && versionRef.current === version) {
+        if (
+          active &&
+          isMountedRef.current &&
+          versionRef.current === version &&
+          activeUidRef.current === reqUid
+        ) {
+          setPatients([]);
+          setNextCursor(null);
+          setHasMore(false);
           setError(err.message);
         }
       } finally {
-        if (active && isMountedRef.current && versionRef.current === version) {
+        if (
+          active &&
+          isMountedRef.current &&
+          versionRef.current === version &&
+          activeUidRef.current === reqUid
+        ) {
           setLoading(false);
         }
       }
@@ -62,23 +92,39 @@ export function DoctorPatientsPage() {
   async function handleLoadMore() {
     if (!hasMore || !nextCursor || loadingMore) return;
     const version = ++versionRef.current;
+    const reqUid = currentUser?.uid || null;
     try {
       setLoadingMore(true);
       setError('');
       const res = await listAuthorizedPatients(currentUser, {
         cursor: nextCursor,
       });
-      if (isMountedRef.current && versionRef.current === version) {
-        setPatients((prev) => [...prev, ...(res.patients || [])]);
+      if (
+        isMountedRef.current &&
+        versionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
+        setPatients((prev) => {
+          const seen = new Set(prev.map((item) => item.consentId));
+          return [...prev, ...(res.patients || []).filter((item) => !seen.has(item.consentId))];
+        });
         setNextCursor(res.nextCursor || null);
         setHasMore(Boolean(res.hasMore && res.nextCursor));
       }
     } catch (err) {
-      if (isMountedRef.current && versionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        versionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setError(err.message);
       }
     } finally {
-      if (isMountedRef.current && versionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        versionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setLoadingMore(false);
       }
     }
@@ -119,7 +165,9 @@ export function DoctorPatientsPage() {
           <p className="records-loading">Loading consented patients...</p>
         ) : patients.length === 0 ? (
           <p className="records-empty">
-            No patients have granted you active consent yet.
+            {hasMore && nextCursor
+              ? 'No active patient consents found in this batch. Click Load More to continue checking older consents.'
+              : 'No patients have granted you active consent yet.'}
           </p>
         ) : (
           patients.map((item) => (

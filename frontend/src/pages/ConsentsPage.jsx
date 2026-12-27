@@ -5,44 +5,96 @@ import { useAuth } from '../hooks/useAuth';
 import { listMyAuditLogs } from '../services/auditService';
 import { listPatientConsents, revokeConsent } from '../services/consentService';
 
+function mergeUniqueBy(existing, incoming, keyName) {
+  const seen = new Set(existing.map((item) => item[keyName]));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seen.has(item[keyName])) {
+      seen.add(item[keyName]);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 export function ConsentsPage() {
   const { currentUser } = useAuth();
   const [consents, setConsents] = useState([]);
+  const [consentsCursor, setConsentsCursor] = useState(null);
+  const [consentsHasMore, setConsentsHasMore] = useState(false);
+  const [loadingMoreConsents, setLoadingMoreConsents] = useState(false);
   const [auditLogs, setAuditLogs] = useState([]);
+  const [auditCursor, setAuditCursor] = useState(null);
+  const [auditHasMore, setAuditHasMore] = useState(false);
+  const [loadingMoreAudit, setLoadingMoreAudit] = useState(false);
   const [loading, setLoading] = useState(true);
   const [revokingId, setRevokingId] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const loadVersionRef = useRef(0);
+  const actionVersionRef = useRef(0);
+  const activeUidRef = useRef(currentUser?.uid || null);
   const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    activeUidRef.current = currentUser?.uid || null;
+  }, [currentUser]);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
       loadVersionRef.current += 1;
+      actionVersionRef.current += 1;
     };
   }, []);
 
   const loadAll = useCallback(async () => {
     const version = ++loadVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     try {
       setLoading(true);
+      setLoadingMoreConsents(false);
+      setLoadingMoreAudit(false);
       setError('');
       const [consentRes, auditRes] = await Promise.all([
         listPatientConsents(currentUser),
         listMyAuditLogs(currentUser, 30),
       ]);
-      if (isMountedRef.current && loadVersionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setConsents(consentRes.consents || []);
+        setConsentsCursor(consentRes.nextCursor || null);
+        setConsentsHasMore(
+          Boolean(consentRes.hasMore && consentRes.nextCursor),
+        );
         setAuditLogs(auditRes.logs || []);
+        setAuditCursor(auditRes.nextCursor || null);
+        setAuditHasMore(Boolean(auditRes.hasMore && auditRes.nextCursor));
       }
     } catch (err) {
-      if (isMountedRef.current && loadVersionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
+        setConsents([]);
+        setConsentsCursor(null);
+        setConsentsHasMore(false);
+        setAuditLogs([]);
+        setAuditCursor(null);
+        setAuditHasMore(false);
         setError(err.message);
       }
     } finally {
-      if (isMountedRef.current && loadVersionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setLoading(false);
       }
     }
@@ -51,9 +103,21 @@ export function ConsentsPage() {
   useEffect(() => {
     let active = true;
     const version = ++loadVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     async function fetchInitial() {
       try {
+        setLoading(true);
         setError('');
+        setNotice('');
+        setRevokingId('');
+        setConsents([]);
+        setConsentsCursor(null);
+        setConsentsHasMore(false);
+        setAuditLogs([]);
+        setAuditCursor(null);
+        setAuditHasMore(false);
+        setLoadingMoreConsents(false);
+        setLoadingMoreAudit(false);
         const [consentRes, auditRes] = await Promise.all([
           listPatientConsents(currentUser),
           listMyAuditLogs(currentUser, 30),
@@ -61,25 +125,40 @@ export function ConsentsPage() {
         if (
           !active ||
           !isMountedRef.current ||
-          loadVersionRef.current !== version
+          loadVersionRef.current !== version ||
+          activeUidRef.current !== reqUid
         ) {
           return;
         }
         setConsents(consentRes.consents || []);
+        setConsentsCursor(consentRes.nextCursor || null);
+        setConsentsHasMore(
+          Boolean(consentRes.hasMore && consentRes.nextCursor),
+        );
         setAuditLogs(auditRes.logs || []);
+        setAuditCursor(auditRes.nextCursor || null);
+        setAuditHasMore(Boolean(auditRes.hasMore && auditRes.nextCursor));
       } catch (err) {
         if (
           active &&
           isMountedRef.current &&
-          loadVersionRef.current === version
+          loadVersionRef.current === version &&
+          activeUidRef.current === reqUid
         ) {
+          setConsents([]);
+          setConsentsCursor(null);
+          setConsentsHasMore(false);
+          setAuditLogs([]);
+          setAuditCursor(null);
+          setAuditHasMore(false);
           setError(err.message);
         }
       } finally {
         if (
           active &&
           isMountedRef.current &&
-          loadVersionRef.current === version
+          loadVersionRef.current === version &&
+          activeUidRef.current === reqUid
         ) {
           setLoading(false);
         }
@@ -91,18 +170,117 @@ export function ConsentsPage() {
     };
   }, [currentUser]);
 
+  async function handleLoadMoreConsents() {
+    if (!consentsHasMore || !consentsCursor || loadingMoreConsents) return;
+    const version = loadVersionRef.current;
+    const reqUid = currentUser?.uid || null;
+    try {
+      setLoadingMoreConsents(true);
+      setError('');
+      const res = await listPatientConsents(currentUser, {
+        cursor: consentsCursor,
+      });
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
+        setConsents((prev) =>
+          mergeUniqueBy(prev, res.consents || [], 'consentId'),
+        );
+        setConsentsCursor(res.nextCursor || null);
+        setConsentsHasMore(Boolean(res.hasMore && res.nextCursor));
+      }
+    } catch (err) {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
+        setError(err.message);
+      }
+    } finally {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
+        setLoadingMoreConsents(false);
+      }
+    }
+  }
+
+  async function handleLoadMoreAudit() {
+    if (!auditHasMore || !auditCursor || loadingMoreAudit) return;
+    const version = loadVersionRef.current;
+    const reqUid = currentUser?.uid || null;
+    try {
+      setLoadingMoreAudit(true);
+      setError('');
+      const res = await listMyAuditLogs(currentUser, 30, auditCursor);
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
+        setAuditLogs((prev) =>
+          mergeUniqueBy(prev, res.logs || [], 'eventId'),
+        );
+        setAuditCursor(res.nextCursor || null);
+        setAuditHasMore(Boolean(res.hasMore && res.nextCursor));
+      }
+    } catch (err) {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
+        setError(err.message);
+      }
+    } finally {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
+        setLoadingMoreAudit(false);
+      }
+    }
+  }
+
   async function handleRevoke(consentId) {
+    const actionVersion = ++actionVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     setError('');
     setNotice('');
     try {
       setRevokingId(consentId);
       await revokeConsent(currentUser, consentId);
+      if (
+        !isMountedRef.current ||
+        actionVersionRef.current !== actionVersion ||
+        activeUidRef.current !== reqUid
+      ) {
+        return;
+      }
       setNotice('Consent revoked. Future doctor access requests using this consent will be denied immediately.');
       await loadAll();
     } catch (err) {
-      setError(err.message);
+      if (
+        isMountedRef.current &&
+        actionVersionRef.current === actionVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setError(err.message);
+      }
     } finally {
-      setRevokingId('');
+      if (
+        isMountedRef.current &&
+        actionVersionRef.current === actionVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setRevokingId('');
+      }
     }
   }
 
@@ -185,6 +363,18 @@ export function ConsentsPage() {
           {renderConsentGroup('Active Consents', activeConsents, true)}
           {renderConsentGroup('Expired Consents', expiredConsents, false)}
           {renderConsentGroup('Revoked Consents', revokedConsents, false)}
+          {consentsHasMore && consentsCursor && (
+            <div className="profile-actions">
+              <button
+                className="records-retry-button"
+                type="button"
+                disabled={loadingMoreConsents}
+                onClick={handleLoadMoreConsents}
+              >
+                {loadingMoreConsents ? 'Loading more consents...' : 'Load More Consents'}
+              </button>
+            </div>
+          )}
 
           <div className="records-list">
             <h3>Access & Consent Audit History</h3>
@@ -201,6 +391,18 @@ export function ConsentsPage() {
               ))
             )}
           </div>
+          {auditHasMore && auditCursor && (
+            <div className="profile-actions">
+              <button
+                className="records-retry-button"
+                type="button"
+                disabled={loadingMoreAudit}
+                onClick={handleLoadMoreAudit}
+              >
+                {loadingMoreAudit ? 'Loading more history...' : 'Load More Audit History'}
+              </button>
+            </div>
+          )}
         </>
       )}
     </section>

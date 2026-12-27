@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
+  sendEmailVerification,
   signInWithEmailAndPassword,
   signOut,
   updateProfile,
@@ -20,6 +21,7 @@ import { registerDoctorProfile } from '../services/doctorService';
 const INVALID_SESSION_AUTH_CODES = new Set([
   'auth/invalid-refresh-token',
   'auth/user-token-expired',
+  'auth/id-token-revoked',
   'auth/user-not-found',
   'auth/user-disabled',
 ]);
@@ -127,6 +129,7 @@ export function AuthProvider({ children }) {
   const [authSessionVersion, setAuthSessionVersion] = useState(0);
   const [userRole, setUserRole] = useState(null);
   const [doctorStatus, setDoctorStatus] = useState(null);
+  const [emailVerified, setEmailVerified] = useState(null);
   const [patientId, setPatientId] = useState('');
   const [patientProfileError, setPatientProfileError] = useState('');
   const [profileDetails, setProfileDetails] = useState({
@@ -270,6 +273,7 @@ export function AuthProvider({ children }) {
           setCurrentUser(null);
           setUserRole(null);
           setDoctorStatus(null);
+          setEmailVerified(null);
           setAuthLoading(false);
         });
 
@@ -326,6 +330,7 @@ export function AuthProvider({ children }) {
         setCurrentUser(null);
         setUserRole(null);
         setDoctorStatus(null);
+        setEmailVerified(null);
         setAuthLoading(false);
         return;
       }
@@ -346,6 +351,7 @@ export function AuthProvider({ children }) {
         setCurrentUser(null);
         setUserRole(null);
         setDoctorStatus(null);
+        setEmailVerified(null);
         setAuthLoading(false);
         return;
       }
@@ -353,10 +359,13 @@ export function AuthProvider({ children }) {
       setCurrentUser(null);
       setUserRole(null);
       setDoctorStatus(null);
+      setEmailVerified(null);
       setAuthLoading(true);
 
       let resolvedRole = 'patient';
       let resolvedDoctorStatus = null;
+      let resolvedEmailVerified =
+        typeof user.emailVerified === 'boolean' ? user.emailVerified : null;
 
       if (typeof user.getIdToken === 'function') {
         try {
@@ -382,6 +391,7 @@ export function AuthProvider({ children }) {
             setCurrentUser(null);
             setUserRole(null);
             setDoctorStatus(null);
+            setEmailVerified(null);
             setAuthLoading(false);
             try {
               await signOut(auth);
@@ -389,6 +399,13 @@ export function AuthProvider({ children }) {
               // Keep the UI signed out even if clearing the stale session fails.
             }
             return;
+          }
+          if (
+            error?.code === 'auth/network-request-failed' ||
+            error?.code === 'auth/too-many-requests' ||
+            error?.code === 'auth/internal-error'
+          ) {
+            console.warn('Temporary Auth token refresh issue:', error.code);
           }
         }
 
@@ -411,6 +428,9 @@ export function AuthProvider({ children }) {
             resolvedRole = claimRole;
             resolvedDoctorStatus = tokenResult?.claims?.doctorStatus || null;
           }
+          if (typeof tokenResult?.claims?.email_verified === 'boolean') {
+            resolvedEmailVerified = tokenResult.claims.email_verified;
+          }
         } catch {
           if (
             !isActive ||
@@ -432,6 +452,7 @@ export function AuthProvider({ children }) {
           setCurrentUser(null);
           setUserRole(null);
           setDoctorStatus(null);
+          setEmailVerified(null);
           setAuthLoading(false);
           try {
             await signOut(auth);
@@ -454,6 +475,7 @@ export function AuthProvider({ children }) {
       setCurrentUser(user);
       setUserRole(resolvedRole);
       setDoctorStatus(resolvedDoctorStatus);
+      setEmailVerified(resolvedEmailVerified);
 
       if (resolvedRole !== 'patient') {
         setAuthLoading(false);
@@ -663,6 +685,11 @@ export function AuthProvider({ children }) {
         setAuthLoading(false);
         setUserRole('patient');
         setDoctorStatus(null);
+        setEmailVerified(
+          typeof result.user?.emailVerified === 'boolean'
+            ? result.user.emailVerified
+            : null,
+        );
         setCurrentUser(result.user);
         return { success: true, user: result.user };
       } catch (error) {
@@ -744,6 +771,11 @@ export function AuthProvider({ children }) {
         profileLoadVersionRef.current += 1;
         setUserRole('doctor');
         setDoctorStatus(apiResult?.doctor?.status || 'pending');
+        setEmailVerified(
+          typeof createdUser?.emailVerified === 'boolean'
+            ? createdUser.emailVerified
+            : null,
+        );
         setCurrentUser(createdUser);
         setAuthLoading(false);
         return { success: true, user: createdUser, doctor: apiResult?.doctor };
@@ -765,6 +797,7 @@ export function AuthProvider({ children }) {
             setCurrentUser(null);
             setUserRole(null);
             setDoctorStatus(null);
+            setEmailVerified(null);
             setAuthLoading(false);
           }
         } else {
@@ -794,21 +827,189 @@ export function AuthProvider({ children }) {
       return null;
     }
     const startMountGeneration = mountGenerationRef.current;
+    const startAuthEvent = authEventRef.current;
+    const startUid = auth.currentUser.uid;
     if (typeof auth.currentUser.getIdTokenResult !== 'function') {
       return null;
     }
     const tokenResult = await auth.currentUser.getIdTokenResult(true);
-    if (!isOperationActive(startMountGeneration)) {
+    if (
+      !isOperationActive(startMountGeneration) ||
+      authEventRef.current !== startAuthEvent ||
+      auth.currentUser?.uid !== startUid
+    ) {
       return null;
     }
     const claimRole = tokenResult?.claims?.role;
     const nextRole =
       claimRole === 'doctor' || claimRole === 'admin' ? claimRole : 'patient';
     const nextStatus = tokenResult?.claims?.doctorStatus || null;
+    const nextVerified =
+      typeof tokenResult?.claims?.email_verified === 'boolean'
+        ? tokenResult.claims.email_verified
+        : typeof auth.currentUser?.emailVerified === 'boolean'
+          ? auth.currentUser.emailVerified
+          : null;
     setUserRole(nextRole);
     setDoctorStatus(nextStatus);
-    return { role: nextRole, doctorStatus: nextStatus };
+    setEmailVerified(nextVerified);
+    return {
+      role: nextRole,
+      doctorStatus: nextStatus,
+      emailVerified: nextVerified,
+    };
   }, [isOperationActive]);
+
+  const resendVerificationEmail = useCallback(async () => {
+    const targetUser = auth.currentUser;
+    if (!isMountedRef.current || !targetUser) {
+      return { success: false, message: 'Please sign in to verify your email.' };
+    }
+    const startMountGeneration = mountGenerationRef.current;
+    const startAuthEvent = authEventRef.current;
+    const startUid = targetUser.uid;
+    try {
+      await sendEmailVerification(targetUser);
+      if (
+        !isOperationActive(startMountGeneration) ||
+        authEventRef.current !== startAuthEvent ||
+        auth.currentUser?.uid !== startUid
+      ) {
+        return { success: false, stale: true };
+      }
+      return {
+        success: true,
+        message: 'Verification email sent. Check your inbox, then refresh your verification status.',
+      };
+    } catch (error) {
+      if (
+        !isOperationActive(startMountGeneration) ||
+        authEventRef.current !== startAuthEvent ||
+        auth.currentUser?.uid !== startUid
+      ) {
+        return { success: false, stale: true };
+      }
+      if (INVALID_SESSION_AUTH_CODES.has(error?.code)) {
+        authEventRef.current += 1;
+        lastAuthUidRef.current = null;
+        advanceAuthSession(null, false);
+        resetProfileForUid(null);
+        setCurrentUser(null);
+        setUserRole(null);
+        setDoctorStatus(null);
+        setEmailVerified(null);
+        setAuthLoading(false);
+        try {
+          await signOut(auth);
+        } catch {
+          // Keep UI signed out even if clearing stale session fails.
+        }
+        return {
+          success: false,
+          message: 'Your session expired. Please sign in again.',
+        };
+      }
+      return {
+        success: false,
+        message:
+          error?.code === 'auth/too-many-requests'
+            ? 'Too many verification emails requested. Please wait before trying again.'
+            : error?.code === 'auth/network-request-failed'
+              ? 'Unable to connect. Check your internet connection and try again.'
+              : 'Could not send verification email right now. Please try again later.',
+      };
+    }
+  }, [advanceAuthSession, isOperationActive, resetProfileForUid]);
+
+  const refreshEmailVerification = useCallback(async () => {
+    const targetUser = auth.currentUser;
+    if (!isMountedRef.current || !targetUser) {
+      return { success: false, message: 'Please sign in to refresh your session.' };
+    }
+    const startMountGeneration = mountGenerationRef.current;
+    const startAuthEvent = authEventRef.current;
+    const startUid = targetUser.uid;
+    try {
+      if (typeof targetUser.reload === 'function') {
+        await targetUser.reload();
+      }
+      if (
+        !isOperationActive(startMountGeneration) ||
+        authEventRef.current !== startAuthEvent ||
+        auth.currentUser?.uid !== startUid
+      ) {
+        return { success: false, stale: true };
+      }
+      let nextVerified =
+        typeof auth.currentUser?.emailVerified === 'boolean'
+          ? auth.currentUser.emailVerified
+          : null;
+      if (typeof auth.currentUser?.getIdTokenResult === 'function') {
+        const tokenResult = await auth.currentUser.getIdTokenResult(true);
+        if (
+          !isOperationActive(startMountGeneration) ||
+          authEventRef.current !== startAuthEvent ||
+          auth.currentUser?.uid !== startUid
+        ) {
+          return { success: false, stale: true };
+        }
+        const claimRole = tokenResult?.claims?.role;
+        const nextRole =
+          claimRole === 'doctor' || claimRole === 'admin' ? claimRole : 'patient';
+        setUserRole(nextRole);
+        setDoctorStatus(tokenResult?.claims?.doctorStatus || null);
+        if (typeof tokenResult?.claims?.email_verified === 'boolean') {
+          nextVerified = tokenResult.claims.email_verified;
+        }
+      }
+      setEmailVerified(nextVerified);
+      return {
+        success: true,
+        emailVerified: nextVerified === true,
+        message:
+          nextVerified === true
+            ? 'Email verified and session refreshed.'
+            : 'Email is not verified yet. Open the link in your inbox, then refresh again.',
+      };
+    } catch (error) {
+      if (
+        !isOperationActive(startMountGeneration) ||
+        authEventRef.current !== startAuthEvent ||
+        auth.currentUser?.uid !== startUid
+      ) {
+        return { success: false, stale: true };
+      }
+      if (INVALID_SESSION_AUTH_CODES.has(error?.code)) {
+        authEventRef.current += 1;
+        lastAuthUidRef.current = null;
+        advanceAuthSession(null, false);
+        resetProfileForUid(null);
+        setCurrentUser(null);
+        setUserRole(null);
+        setDoctorStatus(null);
+        setEmailVerified(null);
+        setAuthLoading(false);
+        try {
+          await signOut(auth);
+        } catch {
+          // Keep UI signed out even if clearing stale session fails.
+        }
+        return {
+          success: false,
+          message: 'Your session expired. Please sign in again.',
+        };
+      }
+      return {
+        success: false,
+        message:
+          error?.code === 'auth/too-many-requests'
+            ? 'Too many attempts. Please wait a moment and try again.'
+            : error?.code === 'auth/network-request-failed'
+              ? 'Unable to connect. Check your internet connection and try again.'
+              : 'Could not refresh verification status. Please try again.',
+      };
+    }
+  }, [advanceAuthSession, isOperationActive, resetProfileForUid]);
 
   const logout = useCallback(async () => {
     const startMountGeneration = mountGenerationRef.current;
@@ -840,6 +1041,7 @@ export function AuthProvider({ children }) {
           setCurrentUser(null);
           setUserRole(null);
           setDoctorStatus(null);
+          setEmailVerified(null);
           setAuthLoading(false);
         }
         return { success: true, cleared: true };
@@ -971,6 +1173,7 @@ export function AuthProvider({ children }) {
       authSessionVersion,
       userRole,
       doctorStatus,
+      emailVerified,
       patientId,
       patientProfileError,
       profileDetails,
@@ -982,6 +1185,8 @@ export function AuthProvider({ children }) {
       register,
       registerDoctor,
       refreshAuthClaims,
+      resendVerificationEmail,
+      refreshEmailVerification,
       logout,
       updateProfileDetails,
       clearProfileMessage,
@@ -992,6 +1197,7 @@ export function AuthProvider({ children }) {
       authSessionVersion,
       userRole,
       doctorStatus,
+      emailVerified,
       patientId,
       patientProfileError,
       profileDetails,
@@ -1003,6 +1209,8 @@ export function AuthProvider({ children }) {
       register,
       registerDoctor,
       refreshAuthClaims,
+      resendVerificationEmail,
+      refreshEmailVerification,
       logout,
       updateProfileDetails,
       clearProfileMessage,

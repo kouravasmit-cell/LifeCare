@@ -7,11 +7,14 @@ export function MedicalRecordsPage() {
   const {
     records,
     recordsLoading,
+    loadingMoreRecords,
+    hasMoreRecords,
     recordSaving,
     recordsError,
     saveError,
     refreshNotice,
     refreshRecords,
+    loadMoreRecords,
     addRecord,
     clearSaveError,
   } = useMedicalRecords();
@@ -23,11 +26,14 @@ export function MedicalRecordsPage() {
       key={`${currentUserUid}:${authSessionVersion}`}
       records={records}
       recordsLoading={recordsLoading}
+      loadingMoreRecords={loadingMoreRecords}
+      hasMoreRecords={hasMoreRecords}
       recordSaving={recordSaving}
       recordsError={recordsError}
       saveError={saveError}
       refreshNotice={refreshNotice}
       onRefresh={refreshRecords}
+      onLoadMore={loadMoreRecords}
       onAddRecord={addRecord}
       onClearSaveError={clearSaveError}
     />

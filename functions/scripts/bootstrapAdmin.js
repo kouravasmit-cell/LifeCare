@@ -621,6 +621,7 @@ async function runAdminBootstrap({
         targetStatus: ADMIN_STATUSES.PENDING_REVOCATION,
         checkIdempotency: (doc) =>
           previousClaims.role !== ROLES.ADMIN &&
+          previousClaims.adminGen === undefined &&
           (!doc || doc.status === ADMIN_STATUSES.REVOKED),
       });
     } catch (error) {
@@ -784,15 +785,34 @@ async function runAdminBootstrap({
     }
 
     // Step 3: Verify lock ownership, re-read LIVE Auth claims (preventing stale
-    // pre-lock reads from skipping admin claim removal), and remove only role="admin".
-    await assertOperationOwnership({
-      db,
-      uid: user.uid,
-      operationId,
-      generation,
-      expectedStatus: ADMIN_STATUSES.PENDING_REVOCATION,
-    });
-    const liveRevokeUser = await auth.getUser(user.uid);
+    // pre-lock reads from skipping admin claim removal), and remove role="admin" + adminGen.
+    let liveRevokeUser;
+    try {
+      await assertOperationOwnership({
+        db,
+        uid: user.uid,
+        operationId,
+        generation,
+        expectedStatus: ADMIN_STATUSES.PENDING_REVOCATION,
+      });
+      liveRevokeUser = await auth.getUser(user.uid);
+    } catch (error) {
+      const isStale =
+        error instanceof AdminOperationError && error.code === 'STALE_OPERATION';
+      await tryWriteAudit(db, fv, {
+        eventType: AUDIT_EVENT_TYPES.ADMIN_REVOKE_FAILED,
+        actorUid,
+        actorRole: 'system',
+        targetUid: user.uid,
+        operation: 'ADMIN_REVOKE',
+        failureStage: isStale ? 'ownership_stale_pre_claim' : 'pre_claim_check',
+        reconciliationRequired: true,
+        result: 'failed',
+        reasonCode: 'ADMIN_REVOKE_FAILED',
+        correlationId: operationId,
+      });
+      throw error;
+    }
     const liveRevokeClaims = { ...(liveRevokeUser.customClaims || {}) };
     if (
       liveRevokeClaims.role === ROLES.ADMIN ||
@@ -827,13 +847,31 @@ async function runAdminBootstrap({
     }
 
     // Step 4: Verify lock ownership and revoke refresh tokens.
-    await assertOperationOwnership({
-      db,
-      uid: user.uid,
-      operationId,
-      generation,
-      expectedStatus: ADMIN_STATUSES.PENDING_REVOCATION,
-    });
+    try {
+      await assertOperationOwnership({
+        db,
+        uid: user.uid,
+        operationId,
+        generation,
+        expectedStatus: ADMIN_STATUSES.PENDING_REVOCATION,
+      });
+    } catch (error) {
+      const isStale =
+        error instanceof AdminOperationError && error.code === 'STALE_OPERATION';
+      await tryWriteAudit(db, fv, {
+        eventType: AUDIT_EVENT_TYPES.ADMIN_REVOKE_FAILED,
+        actorUid,
+        actorRole: 'system',
+        targetUid: user.uid,
+        operation: 'ADMIN_REVOKE',
+        failureStage: isStale ? 'ownership_stale_pre_revoke' : 'pre_revoke_check',
+        reconciliationRequired: true,
+        result: 'failed',
+        reasonCode: 'ADMIN_REVOKE_FAILED',
+        correlationId: operationId,
+      });
+      throw error;
+    }
     try {
       await auth.revokeRefreshTokens(user.uid);
     } catch (error) {
@@ -1032,15 +1070,48 @@ async function runAdminBootstrap({
   }
 
   // Step 3: Verify lock ownership, re-read LIVE Auth claims to avoid overwriting
-  // unrelated claims added before lock acquisition, and grant role="admin".
-  await assertOperationOwnership({
-    db,
-    uid: user.uid,
-    operationId,
-    generation,
-    expectedStatus: ADMIN_STATUSES.PENDING_ACTIVATION,
-  });
-  const liveGrantUser = await auth.getUser(user.uid);
+  // unrelated claims added before lock acquisition, and grant role="admin" + adminGen.
+  let liveGrantUser;
+  try {
+    await assertOperationOwnership({
+      db,
+      uid: user.uid,
+      operationId,
+      generation,
+      expectedStatus: ADMIN_STATUSES.PENDING_ACTIVATION,
+    });
+    liveGrantUser = await auth.getUser(user.uid);
+  } catch (error) {
+    const isStale =
+      error instanceof AdminOperationError && error.code === 'STALE_OPERATION';
+    if (!isStale) {
+      await tryTransitionStatusWithLock({
+        db,
+        fv,
+        uid: user.uid,
+        operationId,
+        generation,
+        expectedStatus: ADMIN_STATUSES.PENDING_ACTIVATION,
+        nextStatus: ADMIN_STATUSES.FAILED,
+        releaseLock: false,
+        failureStage: 'pre_claim_check',
+        reconciliationRequired: true,
+      });
+    }
+    await tryWriteAudit(db, fv, {
+      eventType: AUDIT_EVENT_TYPES.ADMIN_BOOTSTRAP_FAILED,
+      actorUid,
+      actorRole: 'system',
+      targetUid: user.uid,
+      operation: 'ADMIN_BOOTSTRAP',
+      failureStage: isStale ? 'ownership_stale_pre_claim' : 'pre_claim_check',
+      reconciliationRequired: true,
+      result: 'failed',
+      reasonCode: 'ADMIN_BOOTSTRAP_FAILED',
+      correlationId: operationId,
+    });
+    throw error;
+  }
   const rollbackBaselineClaims = { ...(liveGrantUser.customClaims || {}) };
   if (rollbackBaselineClaims.role === ROLES.DOCTOR) {
     await tryTransitionStatusWithLock({
@@ -1104,22 +1175,58 @@ async function runAdminBootstrap({
   // Post-RPC fencing check: if ownership was lost during the Auth RPC itself,
   // abort immediately with STALE_OPERATION before revoking tokens or auditing
   // completion. The stale adminGen fencing token cannot authorize /admin/*.
-  await assertOperationOwnership({
-    db,
-    uid: user.uid,
-    operationId,
-    generation,
-    expectedStatus: ADMIN_STATUSES.PENDING_ACTIVATION,
-  });
+  try {
+    await assertOperationOwnership({
+      db,
+      uid: user.uid,
+      operationId,
+      generation,
+      expectedStatus: ADMIN_STATUSES.PENDING_ACTIVATION,
+    });
+  } catch (error) {
+    const isStale =
+      error instanceof AdminOperationError && error.code === 'STALE_OPERATION';
+    await tryWriteAudit(db, fv, {
+      eventType: AUDIT_EVENT_TYPES.ADMIN_BOOTSTRAP_FAILED,
+      actorUid,
+      actorRole: 'system',
+      targetUid: user.uid,
+      operation: 'ADMIN_BOOTSTRAP',
+      failureStage: isStale ? 'ownership_stale_post_claim' : 'post_claim_check',
+      reconciliationRequired: true,
+      result: 'failed',
+      reasonCode: 'ADMIN_BOOTSTRAP_FAILED',
+      correlationId: operationId,
+    });
+    throw error;
+  }
 
   // Step 4: Verify lock ownership and revoke existing refresh tokens.
-  await assertOperationOwnership({
-    db,
-    uid: user.uid,
-    operationId,
-    generation,
-    expectedStatus: ADMIN_STATUSES.PENDING_ACTIVATION,
-  });
+  try {
+    await assertOperationOwnership({
+      db,
+      uid: user.uid,
+      operationId,
+      generation,
+      expectedStatus: ADMIN_STATUSES.PENDING_ACTIVATION,
+    });
+  } catch (error) {
+    const isStale =
+      error instanceof AdminOperationError && error.code === 'STALE_OPERATION';
+    await tryWriteAudit(db, fv, {
+      eventType: AUDIT_EVENT_TYPES.ADMIN_BOOTSTRAP_FAILED,
+      actorUid,
+      actorRole: 'system',
+      targetUid: user.uid,
+      operation: 'ADMIN_BOOTSTRAP',
+      failureStage: isStale ? 'ownership_stale_pre_revoke' : 'pre_revoke_check',
+      reconciliationRequired: true,
+      result: 'failed',
+      reasonCode: 'ADMIN_BOOTSTRAP_FAILED',
+      correlationId: operationId,
+    });
+    throw error;
+  }
   try {
     await auth.revokeRefreshTokens(user.uid);
   } catch (error) {

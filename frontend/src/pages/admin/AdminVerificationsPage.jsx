@@ -4,6 +4,7 @@ import { useAuth } from '../../hooks/useAuth';
 import {
   decideDoctorVerification,
   listVerificationRequests,
+  syncDoctorAuthState,
 } from '../../services/adminService';
 
 const VERIFICATION_METHOD_OPTIONS = [
@@ -15,6 +16,15 @@ const VERIFICATION_METHOD_OPTIONS = [
 
 export function AdminVerificationsPage() {
   const { currentUser } = useAuth();
+  return (
+    <AdminVerificationsContent
+      key={currentUser?.uid || 'anon'}
+      currentUser={currentUser}
+    />
+  );
+}
+
+function AdminVerificationsContent({ currentUser }) {
   const [statusFilter, setStatusFilter] = useState('pending');
   const [doctors, setDoctors] = useState([]);
   const [nextCursor, setNextCursor] = useState(null);
@@ -28,18 +38,26 @@ export function AdminVerificationsPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const loadVersionRef = useRef(0);
+  const decisionVersionRef = useRef(0);
+  const activeUidRef = useRef(currentUser?.uid || null);
   const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    activeUidRef.current = currentUser?.uid || null;
+  }, [currentUser]);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
       loadVersionRef.current += 1;
+      decisionVersionRef.current += 1;
     };
   }, []);
 
   const loadDoctors = useCallback(async () => {
     const version = ++loadVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     try {
       setLoading(true);
       setLoadingMore(false);
@@ -47,20 +65,32 @@ export function AdminVerificationsPage() {
       setNextCursor(null);
       setHasMore(false);
       const res = await listVerificationRequests(currentUser, statusFilter);
-      if (isMountedRef.current && loadVersionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setDoctors(res.doctors || []);
         setNextCursor(res.nextCursor || null);
         setHasMore(Boolean(res.hasMore && res.nextCursor));
       }
     } catch (err) {
-      if (isMountedRef.current && loadVersionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setDoctors([]);
         setNextCursor(null);
         setHasMore(false);
         setError(err.message);
       }
     } finally {
-      if (isMountedRef.current && loadVersionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setLoading(false);
       }
     }
@@ -69,11 +99,13 @@ export function AdminVerificationsPage() {
   useEffect(() => {
     let active = true;
     const version = ++loadVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     async function fetchDoctors() {
       try {
         setLoading(true);
         setLoadingMore(false);
         setError('');
+        setNotice('');
         setDoctors([]);
         setNextCursor(null);
         setHasMore(false);
@@ -81,7 +113,8 @@ export function AdminVerificationsPage() {
         if (
           active &&
           isMountedRef.current &&
-          loadVersionRef.current === version
+          loadVersionRef.current === version &&
+          activeUidRef.current === reqUid
         ) {
           setDoctors(res.doctors || []);
           setNextCursor(res.nextCursor || null);
@@ -91,7 +124,8 @@ export function AdminVerificationsPage() {
         if (
           active &&
           isMountedRef.current &&
-          loadVersionRef.current === version
+          loadVersionRef.current === version &&
+          activeUidRef.current === reqUid
         ) {
           setDoctors([]);
           setNextCursor(null);
@@ -102,7 +136,8 @@ export function AdminVerificationsPage() {
         if (
           active &&
           isMountedRef.current &&
-          loadVersionRef.current === version
+          loadVersionRef.current === version &&
+          activeUidRef.current === reqUid
         ) {
           setLoading(false);
         }
@@ -117,23 +152,39 @@ export function AdminVerificationsPage() {
   async function handleLoadMore() {
     if (!hasMore || !nextCursor || loadingMore) return;
     const version = ++loadVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     try {
       setLoadingMore(true);
       setError('');
       const res = await listVerificationRequests(currentUser, statusFilter, {
         cursor: nextCursor,
       });
-      if (isMountedRef.current && loadVersionRef.current === version) {
-        setDoctors((prev) => [...prev, ...(res.doctors || [])]);
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
+        setDoctors((prev) => {
+          const seen = new Set(prev.map((d) => d.uid));
+          return [...prev, ...(res.doctors || []).filter((d) => !seen.has(d.uid))];
+        });
         setNextCursor(res.nextCursor || null);
         setHasMore(Boolean(res.hasMore && res.nextCursor));
       }
     } catch (err) {
-      if (isMountedRef.current && loadVersionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setError(err.message);
       }
     } finally {
-      if (isMountedRef.current && loadVersionRef.current === version) {
+      if (
+        isMountedRef.current &&
+        loadVersionRef.current === version &&
+        activeUidRef.current === reqUid
+      ) {
         setLoadingMore(false);
       }
     }
@@ -168,6 +219,8 @@ export function AdminVerificationsPage() {
       return;
     }
 
+    const decisionVersion = ++decisionVersionRef.current;
+    const reqUid = currentUser?.uid || null;
     try {
       setBusyUid(doctorUid);
       await decideDoctorVerification(currentUser, doctorUid, {
@@ -176,12 +229,71 @@ export function AdminVerificationsPage() {
         verificationMethod,
         evidenceReference,
       });
+      if (
+        !isMountedRef.current ||
+        decisionVersionRef.current !== decisionVersion ||
+        activeUidRef.current !== reqUid
+      ) {
+        return;
+      }
       setNotice(`Doctor ${doctorUid} updated to ${decision}.`);
       await loadDoctors();
     } catch (err) {
-      setError(err.message);
+      if (
+        isMountedRef.current &&
+        decisionVersionRef.current === decisionVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setError(err.message);
+      }
     } finally {
-      setBusyUid('');
+      if (
+        isMountedRef.current &&
+        decisionVersionRef.current === decisionVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setBusyUid('');
+      }
+    }
+  }
+
+  async function handleSyncAuth(doctorUid) {
+    setError('');
+    setNotice('');
+    const decisionVersion = ++decisionVersionRef.current;
+    const reqUid = currentUser?.uid || null;
+    try {
+      setBusyUid(doctorUid);
+      const res = await syncDoctorAuthState(currentUser, doctorUid);
+      if (
+        !isMountedRef.current ||
+        decisionVersionRef.current !== decisionVersion ||
+        activeUidRef.current !== reqUid
+      ) {
+        return;
+      }
+      setNotice(
+        res?.synced?.alreadySynced
+          ? `Doctor ${doctorUid} Auth state is already synchronized.`
+          : `Doctor ${doctorUid} Auth claims and session state synchronized.`,
+      );
+      await loadDoctors();
+    } catch (err) {
+      if (
+        isMountedRef.current &&
+        decisionVersionRef.current === decisionVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setError(err.message);
+      }
+    } finally {
+      if (
+        isMountedRef.current &&
+        decisionVersionRef.current === decisionVersion &&
+        activeUidRef.current === reqUid
+      ) {
+        setBusyUid('');
+      }
     }
   }
 
@@ -264,6 +376,30 @@ export function AdminVerificationsPage() {
                 <p>Evidence Ref: {doctor.evidenceReference}</p>
               )}
               <span>{doctor.status.toUpperCase()}</span>
+              {(doctor.reconciliationRequired ||
+                doctor.claimSyncPending ||
+                doctor.tokenRevokePending) && (
+                <div className="records-error" role="alert">
+                  <p>
+                    <strong>Auth sync reconciliation required:</strong>{' '}
+                    {[
+                      doctor.claimSyncPending ? 'claim sync pending' : '',
+                      doctor.tokenRevokePending ? 'token revocation pending' : '',
+                    ]
+                      .filter(Boolean)
+                      .join(', ') || doctor.failureStage || 'pending review'}
+                    .
+                  </p>
+                  <button
+                    className="records-retry-button"
+                    type="button"
+                    disabled={busyUid === doctor.uid}
+                    onClick={() => handleSyncAuth(doctor.uid)}
+                  >
+                    {busyUid === doctor.uid ? 'Syncing...' : 'Retry Auth Sync'}
+                  </button>
+                </div>
+              )}
 
               {(doctor.status === 'pending' || doctor.status === 'suspended') && (
                 <>

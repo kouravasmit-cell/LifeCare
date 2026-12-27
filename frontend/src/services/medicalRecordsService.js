@@ -6,6 +6,7 @@ import {
   orderBy,
   query,
   serverTimestamp,
+  startAfter,
   where,
 } from 'firebase/firestore';
 
@@ -230,6 +231,45 @@ export async function addMedicalRecord(user, formData) {
   const recordsRef = collection(db, 'medicalRecords');
 
   return addDoc(recordsRef, record);
+}
+
+// Retrieve a single cursor-paginated page of records belonging to the signed-in patient.
+export async function getMedicalRecordsPage(
+  user,
+  { pageSize = MAX_MEDICAL_RECORDS_PAGE_SIZE, cursorDoc = null } = {},
+) {
+  if (!user?.uid) {
+    throw new Error('User authentication is required.');
+  }
+
+  const safeLimit =
+    Number.isSafeInteger(pageSize) && pageSize > 0
+      ? Math.min(pageSize, MAX_MEDICAL_RECORDS_PAGE_SIZE)
+      : MAX_MEDICAL_RECORDS_PAGE_SIZE;
+
+  const recordsRef = collection(db, 'medicalRecords');
+  const constraints = [
+    where('patientUid', '==', user.uid),
+    orderBy('createdAt', 'desc'),
+  ];
+  if (cursorDoc) {
+    constraints.push(startAfter(cursorDoc));
+  }
+  constraints.push(limit(safeLimit + 1));
+
+  const snapshot = await getDocs(query(recordsRef, ...constraints));
+  const hasMore = snapshot.docs.length > safeLimit;
+  const pageDocs = hasMore ? snapshot.docs.slice(0, safeLimit) : snapshot.docs;
+  const records = pageDocs.map((document) => ({
+    id: document.id,
+    ...document.data(),
+  }));
+
+  return {
+    records,
+    lastDoc: hasMore && pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
+    hasMore,
+  };
 }
 
 // Retrieve records belonging to the signed-in patient (bounded page limit)
