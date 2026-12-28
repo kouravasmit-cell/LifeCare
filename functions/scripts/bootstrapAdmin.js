@@ -1374,6 +1374,92 @@ async function runAdminBootstrap({
   return { status: 'granted', uid: user.uid, operationId, generation };
 }
 
+function isLoopbackEmulatorHost(rawHost) {
+  if (typeof rawHost !== 'string') return false;
+  const trimmed = rawHost.trim();
+  const match = trimmed.match(/^(127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/i);
+  if (!match) return false;
+  const port = Number(match[2]);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function resolveCliProjectId(env = process.env) {
+  const hasAuthVar = Object.prototype.hasOwnProperty.call(
+    env,
+    'FIREBASE_AUTH_EMULATOR_HOST',
+  );
+  const hasFirestoreVar = Object.prototype.hasOwnProperty.call(
+    env,
+    'FIRESTORE_EMULATOR_HOST',
+  );
+  const authHost = hasAuthVar
+    ? String(env.FIREBASE_AUTH_EMULATOR_HOST ?? '').trim()
+    : '';
+  const firestoreHost = hasFirestoreVar
+    ? String(env.FIRESTORE_EMULATOR_HOST ?? '').trim()
+    : '';
+
+  if (
+    (hasAuthVar && !authHost) ||
+    (hasFirestoreVar && !firestoreHost)
+  ) {
+    return {
+      projectId: '',
+      error:
+        'Emulator host environment variable is empty or whitespace-only. Set both FIREBASE_AUTH_EMULATOR_HOST and FIRESTORE_EMULATOR_HOST or unset both.',
+    };
+  }
+
+  if ((authHost && !firestoreHost) || (!authHost && firestoreHost)) {
+    return {
+      projectId: '',
+      error:
+        'Partial emulator configuration detected. Set BOTH FIREBASE_AUTH_EMULATOR_HOST and FIRESTORE_EMULATOR_HOST before running against local emulators.',
+    };
+  }
+
+  if (authHost && firestoreHost) {
+    if (!isLoopbackEmulatorHost(authHost) || !isLoopbackEmulatorHost(firestoreHost)) {
+      return {
+        projectId: '',
+        error:
+          'Emulator host values must be valid loopback host:port entries (127.0.0.1:<port>, localhost:<port>, or [::1]:<port>).',
+      };
+    }
+  }
+
+  const bothEmulators = Boolean(authHost && firestoreHost);
+  const gcloudProject =
+    typeof env.GCLOUD_PROJECT === 'string' ? env.GCLOUD_PROJECT.trim() : '';
+  const firebaseProject =
+    typeof env.FIREBASE_PROJECT_ID === 'string'
+      ? env.FIREBASE_PROJECT_ID.trim()
+      : '';
+
+  if (gcloudProject && firebaseProject && gcloudProject !== firebaseProject) {
+    return {
+      projectId: '',
+      error:
+        'Conflicting GCLOUD_PROJECT and FIREBASE_PROJECT_ID environment variables.',
+    };
+  }
+
+  const explicitProject = gcloudProject || firebaseProject;
+  if (explicitProject) {
+    return { projectId: explicitProject, isEmulator: bothEmulators, error: null };
+  }
+
+  if (bothEmulators) {
+    return { projectId: 'lifecare-b546d', isEmulator: true, error: null };
+  }
+
+  return {
+    projectId: '',
+    error:
+      'Set GCLOUD_PROJECT (or FIREBASE_PROJECT_ID) explicitly before running bootstrapAdmin.js outside the local emulators.',
+  };
+}
+
 async function main() {
   const { uid, expectedOperationId, confirmed, revoke, releaseLock } = parseArgs(
     process.argv.slice(2),
@@ -1385,10 +1471,14 @@ async function main() {
     process.exit(1);
   }
 
+  const resolved = resolveCliProjectId(process.env);
+  if (resolved.error || !resolved.projectId) {
+    console.error(resolved.error || 'Unable to resolve Firebase project ID.');
+    process.exit(1);
+  }
+
   if (getApps().length === 0) {
-    initializeApp({
-      projectId: process.env.GCLOUD_PROJECT || 'lifecare-b546d',
-    });
+    initializeApp({ projectId: resolved.projectId });
   }
 
   if (releaseLock) {
@@ -1422,6 +1512,7 @@ if (require.main === module) {
 module.exports = {
   AdminOperationError,
   parseArgs,
+  resolveCliProjectId,
   acquireAdminLock,
   assertOperationOwnership,
   transitionAdminStatusWithLock,

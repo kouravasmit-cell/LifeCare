@@ -21,6 +21,7 @@ const {
 const {
   AdminOperationError,
   parseArgs,
+  resolveCliProjectId,
   recoverAdminLock,
   runAdminBootstrap,
 } = require('../scripts/bootstrapAdmin');
@@ -3262,5 +3263,75 @@ describe('Phase 5 Finalization Audit Fixes (M-1–M-3, L-1–L-8)', () => {
     }
     assert.equal(warnings.some((w) => /REQUIRE_APP_CHECK=false/.test(w)), true);
     assert.equal(warnings.some((w) => /ALLOWED_ORIGINS/.test(w)), true);
+  });
+
+  it('M-2: resolveCliProjectId requires both emulator hosts or explicit project ID and rejects partial/whitespace config', () => {
+    // Both emulators set -> safe local fallback.
+    const both = resolveCliProjectId({
+      FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9099',
+      FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080',
+    });
+    assert.equal(both.error, null);
+    assert.equal(both.projectId, 'lifecare-b546d');
+    assert.equal(both.isEmulator, true);
+
+    // Partial configs must fail loudly and never fall back to production.
+    assert.match(
+      resolveCliProjectId({ FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9099' }).error,
+      /Partial emulator configuration/,
+    );
+    assert.match(
+      resolveCliProjectId({ FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080' }).error,
+      /Partial emulator configuration/,
+    );
+    assert.match(
+      resolveCliProjectId({
+        FIREBASE_AUTH_EMULATOR_HOST: '   ',
+        FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080',
+      }).error,
+      /empty or whitespace-only/,
+    );
+    assert.match(
+      resolveCliProjectId({
+        FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9099',
+        FIRESTORE_EMULATOR_HOST: '   ',
+      }).error,
+      /empty or whitespace-only/,
+    );
+
+    // Neither emulator nor explicit project -> error.
+    assert.match(resolveCliProjectId({}).error, /GCLOUD_PROJECT/);
+
+    // Conflicting explicit project vars -> error.
+    assert.match(
+      resolveCliProjectId({
+        GCLOUD_PROJECT: 'proj-a',
+        FIREBASE_PROJECT_ID: 'proj-b',
+      }).error,
+      /Conflicting/,
+    );
+
+    // Explicit project outside emulators -> accepted.
+    const explicit = resolveCliProjectId({ GCLOUD_PROJECT: 'lifecare-stg-1' });
+    assert.equal(explicit.error, null);
+    assert.equal(explicit.projectId, 'lifecare-stg-1');
+    assert.equal(explicit.isEmulator, false);
+
+    // F-4: IPv6 loopback accepted; non-loopback / invalid ports / schemes rejected.
+    const ipv6 = resolveCliProjectId({
+      FIREBASE_AUTH_EMULATOR_HOST: '[::1]:9099',
+      FIRESTORE_EMULATOR_HOST: 'localhost:8080',
+    });
+    assert.equal(ipv6.error, null);
+    assert.equal(ipv6.isEmulator, true);
+
+    for (const badHosts of [
+      { FIREBASE_AUTH_EMULATOR_HOST: 'evil.example:9099', FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080' },
+      { FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9099', FIRESTORE_EMULATOR_HOST: '0.0.0.0:8080' },
+      { FIREBASE_AUTH_EMULATOR_HOST: 'http://127.0.0.1:9099', FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080' },
+      { FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:99999', FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080' },
+    ]) {
+      assert.match(resolveCliProjectId(badHosts).error, /valid loopback host:port/);
+    }
   });
 });

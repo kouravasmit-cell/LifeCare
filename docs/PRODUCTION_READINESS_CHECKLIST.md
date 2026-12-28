@@ -1,8 +1,8 @@
 # LifeCare — Production-Readiness Checklist
 
 **Project:** LifeCare (`lifecare-b546d`)
-**Prepared:** Phase 5 Finalization (local code complete; **NOT deployed**)
-**Deployment Readiness Verdict:** **NOT READY FOR PRODUCTION DEPLOYMENT** until all items marked **Blocks Deployment: Yes** are completed externally.
+**Prepared:** Phase 6 Execution (local config/CI/bundle/preflight complete; **NOT deployed**)
+**Deployment Readiness Verdict:** **NOT READY FOR PRODUCTION** until all items marked **Blocks Deployment: Yes** are completed externally.
 
 > **Important:** Do not deploy Functions, Hosting, or Firestore Rules, do not enable billing, and do not publish credentials until every blocking prerequisite below is reviewed and signed off.
 
@@ -20,9 +20,9 @@
 | 6 | Production CORS / `ALLOWED_ORIGINS` | Strict exact `https://`-only parser enforced; unset in production env | **Yes** | Production domain decision + Functions env var |
 | 7 | SMTP & email verification delivery | Server-side enforcement (`REQUIRE_EMAIL_VERIFICATION=true`) & UI banner complete; default Firebase sender only | **Yes** (deliverability & sender domain) | External DNS / SMTP provider (optional custom SMTP) |
 | 8 | External medical council registry | Deferred (manual external verification workflow enforced with method + evidence ref) | **Conditional** (No for manual-review MVP; Yes for automated verification) | External regulatory registry access/contract |
-| 9 | Node.js, Firebase Functions & Java runtime | `functions` targets Node `22`; local host runs Node `v26.15.0` & Java `< 25` warning | **Yes** (CI/build pinning) | None (toolchain config / CI runner) |
-| 10 | Dependency vulnerabilities & upgrades | `frontend/`: `0` advisories; `functions/`: `8` moderate transitive (`uuid <11.1.1`) | **No** (monitored) / **Review before GA** | None (upstream `firebase-functions` upgrade) |
-| 11 | Production env vars & secrets | Code uses env vars; production values intentionally unset; zero secrets in repo | **Yes** | Environment config / Secret Manager |
+| 9 | Node.js, Firebase Functions & Java runtime | `.nvmrc`/`.node-version` (`22`) & `.github/workflows/ci.yml` (Node `22` + JDK `25`) added; local host runs Node `v26.15.0` & JDK `21.0.10` (`gcloud` not installed) | **Yes** (CI run & local parity) | None (toolchain config / Cloud Shell) |
+| 10 | Dependency vulnerabilities & upgrades | `frontend/`: `0` advisories; `functions/`: `9` moderate transitive (`uuid <11.1.1`) | **No** (monitored) / **Review before GA** | None (upstream `firebase-functions` upgrade) |
+| 11 | Production env vars & secrets | Env-driven `firebaseConfig` (`VITE_FIREBASE_*` fails closed non-dev), `frontend/.env.example`, `functions/.env.example`, and `scripts/preflight.js` ready; real values unset | **Yes** | Environment config / Secret Manager |
 | 12 | Backup, rollback & monitoring procedures | Runbooks written; automated Firestore backups, alerts, and budget alerts not configured | **Yes** | Billing (Cloud Storage exports / Monitoring / Budgets) |
 | 13 | Production smoke tests & security verification | Automated unit/rules/emulator E2E pass locally; no staging/prod run yet | **Yes** (post-deploy gate) | Staging/production environment access |
 
@@ -96,7 +96,7 @@
 ### 10. Dependency Vulnerabilities and Upgrades
 - **Current status:** Verified via `npm audit --omit=dev`:
   - `frontend/`: **`0` vulnerabilities**
-  - `functions/`: **`8` moderate severity vulnerabilities** (`uuid <11.1.1`, `GHSA-w5hq-g745-h8pq`, transitive via `firebase-admin@13.10.0` → `@google-cloud/firestore` / `@google-cloud/storage` / `gaxios` / `google-gax` / `teeny-request` / `retry-request`).
+  - `functions/`: **`9` moderate severity vulnerabilities** (`uuid <11.1.1`, `GHSA-w5hq-g745-h8pq`, transitive via `firebase-admin@13.10.0` / `firebase-functions@6.6.0` → `@google-cloud/firestore`, `@google-cloud/storage`, `gaxios`, `google-gax`, `teeny-request`, `retry-request`).
   - **Fix assessment:** `npm audit` recommends a breaking upgrade to `firebase-admin@14.7.0`, which conflicts with `firebase-functions@6.6.0` peer dependencies. No non-breaking patch exists in `firebase-admin@13.x`. LifeCare does not pass untrusted input into `uuid.v4`/RNG seeding in ways exposed by `GHSA-w5hq-g745-h8pq`, though transitive upgrades must still be tracked.
 - **What is missing:** Upstream `firebase-functions` release compatible with `firebase-admin@14` (plus optional Vite bundle code splitting to resolve the ~989 kB main chunk warning).
 - **Required action:** Monitor `firebase-functions` and `firebase-admin` releases, re-run `npm audit --omit=dev` on every release, and upgrade only after running the full backend + rules + multi-emulator E2E suite.
@@ -104,15 +104,16 @@
 - **Blocks deployment:** **No** (no Critical/High advisories; moderate transitive advisory documented and accepted provisionally with monitoring).
 
 ### 11. Production Environment Variables and Secrets
-- **Current status:** No secrets, private keys, service account JSON files, or `.env` files are committed. `.gitignore` excludes `.env`, `.env.*`, `serviceAccountKey.json`, `*.log`, `node_modules/`, `dist/`, and `.firebase/`.
+- **Current status:** No secrets, private keys, service account JSON files, or `.env` files are committed. `.gitignore` excludes `.env`, `.env.*`, `serviceAccountKey.json`, `*.log`, `node_modules/`, `dist/`, and `.firebase/`. `frontend/src/firebase/firebaseConfig.js` requires explicit `VITE_FIREBASE_*` in non-dev builds (never falls back to `lifecare-b546d`). Templates live in `frontend/.env.example` and `functions/.env.example`; `scripts/preflight.js` enforces exact project/origin/flag checks before any deploy.
 - **Required backend variables (Cloud Functions Gen 2):**
   - `ALLOWED_ORIGINS` — comma-separated exact `https://` origin(s) (required).
   - `REQUIRE_APP_CHECK` — omit or set `true` (default fail-closed in hosted cloud; startup warning logged if `false`).
   - `REQUIRE_EMAIL_VERIFICATION` — omit or set `true` (default fail-closed in hosted cloud; startup warning logged if `false`).
-- **Required frontend build-time variables (`frontend/.env.production` — public client config only, never server secrets):**
+- **Required frontend build-time variables (`frontend/.env.staging` / `frontend/.env.production` — public client config only, never server secrets):**
+  - `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID` (optional `VITE_FIREBASE_MEASUREMENT_ID`).
   - `VITE_API_BASE_URL` — deployed HTTPS URL of the `api` Cloud Function (never an emulator URL).
   - `VITE_RECAPTCHA_ENTERPRISE_SITE_KEY` — reCAPTCHA Enterprise site key from Item 1.
-  - Never set `VITE_APP_CHECK_DEBUG_TOKEN` in production builds (code ignores it outside `import.meta.env.DEV`).
+  - Never set `VITE_APP_CHECK_DEBUG_TOKEN` in staging or production builds (ignored outside `import.meta.env.DEV` and rejected by `scripts/preflight.js`).
 - **What is missing:** Actual staging/production values provisioned in the deployment environment.
 - **Required action:** Store production config in GCP Secret Manager / Cloud Functions environment config (never in Git) and verify the built `frontend/dist/` bundle contains no emulator URLs or secrets before Hosting deploy.
 - **Credentials / billing / external setup:** Deployment operator credentials + real domains/keys.
@@ -137,6 +138,7 @@
 ## Non-Blocking Technical Debt / Residual Limitations
 
 - **Residual Auth/Firestore TOCTOU window:** Firebase Auth custom claims and Cloud Firestore do not share a distributed transaction. While `adminGen` / `activeGeneration` fencing and `authSyncVersion` checks ensure revoked admins and stale doctor transitions cannot regain unauthorized backend access, operators performing manual lock recovery must still inspect live Auth custom claims and `tokensValidAfterTime`.
-- **Vite main chunk size warning:** `frontend/dist/assets/index-*.js` is ~989.58 kB (~297.86 kB gzip); Doctor and Admin routes are already lazy-loaded, and manual chunking for Firebase/React can be added post-launch.
+- **Vite main chunk size warning:** Resolved at app level — Phase 6 code splitting reduced `index-*.js` from ~989.58 kB to **72.22 kB** (`19.14 kB` gzip). Only `firebase-firestore-*.js` remains at `504.98 kB` (`152.65 kB` gzip), ~`5 kB` above Vite's default `500 kB` threshold (kept visible rather than hiding with `chunkSizeWarningLimit`).
+- **See also:** [STAGING_SETUP_GUIDE.md](STAGING_SETUP_GUIDE.md), [CI_CD_GUIDE.md](CI_CD_GUIDE.md), [OPERATIONS_AND_ROLLBACK.md](OPERATIONS_AND_ROLLBACK.md), and [PHASE_6_EXECUTION_PLAN.md](PHASE_6_EXECUTION_PLAN.md).
 - **Case-insensitive doctor directory sorting:** `listVerifiedDoctors` orders by `fullName ASC` (case-sensitive UTF-8) for compatibility with existing documents lacking `fullNameLower`; add a `fullNameLower` backfill migration before switching ordering.
 - **Patient portal placeholders:** `Upload Reports` and `Doctor Information` screens remain future feature scope.

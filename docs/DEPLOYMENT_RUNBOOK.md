@@ -56,31 +56,44 @@ Verify hosted cloud startup logs do **not** emit any of these warnings:
 - `SECURITY WARNING: REQUIRE_EMAIL_VERIFICATION=false...`
 - `CONFIGURATION WARNING: ALLOWED_ORIGINS is unset...`
 
-### Frontend (`frontend/.env.production` — NOT committed to Git)
+### Frontend (`frontend/.env.staging` / `frontend/.env.production` — NOT committed to Git)
+
+Copy from [frontend/.env.example](../frontend/.env.example). All 6 required `VITE_FIREBASE_*` keys **must** be supplied explicitly (non-dev builds never fall back to `lifecare-b546d`):
 
 ```dotenv
+VITE_FIREBASE_API_KEY=<YOUR_FIREBASE_WEB_API_KEY>
+VITE_FIREBASE_AUTH_DOMAIN=<YOUR_PROJECT_ID>.firebaseapp.com
+VITE_FIREBASE_PROJECT_ID=<YOUR_PROJECT_ID>
+VITE_FIREBASE_STORAGE_BUCKET=<YOUR_PROJECT_ID>.firebasestorage.app
+VITE_FIREBASE_MESSAGING_SENDER_ID=<YOUR_MESSAGING_SENDER_ID>
+VITE_FIREBASE_APP_ID=<YOUR_FIREBASE_WEB_APP_ID>
+
 # Public deployed Cloud Functions Gen 2 HTTPS URL (must NOT be 127.0.0.1 / emulator URL)
-VITE_API_BASE_URL=https://<REGION>-lifecare-b546d.cloudfunctions.net/api
+VITE_API_BASE_URL=https://<REGION>-<YOUR_PROJECT_ID>.cloudfunctions.net/api
 
 # Public reCAPTCHA Enterprise site key registered in Firebase App Check
 VITE_RECAPTCHA_ENTERPRISE_SITE_KEY=<YOUR_RECAPTCHA_ENTERPRISE_SITE_KEY>
 ```
 
-> Never set `VITE_APP_CHECK_DEBUG_TOKEN` in production builds (and `frontend/src/firebase/firebase.js` ignores it outside `import.meta.env.DEV`).
+> Never set `VITE_APP_CHECK_DEBUG_TOKEN` in staging or production builds (ignored outside `import.meta.env.DEV` and rejected by `scripts/preflight.js`).
 
 ---
 
-## 3. Build & Scan Production Frontend Bundle
+## 3. Build, Bundle Scan & Deployment Preflight
 
 ```powershell
-# Build with production environment variables
-npm.cmd --prefix frontend run build
+# Build with explicit mode/environment variables
+npm.cmd --prefix frontend run build -- --mode staging
+# (or for production after staging sign-off: npm.cmd --prefix frontend run build -- --mode production)
 
 # Scan frontend/dist/assets for forbidden dev/emulator strings or secrets
-node -e "const fs=require('fs'),p=require('path'); const dir='frontend/dist/assets'; const files=fs.readdirSync(dir).filter(x=>x.endsWith('.js')||x.endsWith('.css')); const pats=[/127\.0\.0\.1/,/localhost:5001/,/localhost:8080/,/localhost:9099/,/us-central1\/api/,/BEGIN PRIVATE KEY/,/LocalAdminOnly/,/LocalDoctorOnly/,/FIREBASE_APPCHECK_DEBUG_TOKEN/,/serviceAccountKey/i]; let hits=0; for (const f of files) { const c=fs.readFileSync(p.join(dir,f),'utf8'); for (const re of pats) { if (re.test(c)) { console.error('FORBIDDEN HIT:', f, re); hits++; } } } console.log('Scanned', files.length, 'files, hits:', hits); if (hits>0) process.exit(1);"
+node scripts/bundle-scan.js
+
+# Run read-only deployment preflight (never executes firebase deploy; refuses lifecare-b546d for --env staging)
+node scripts/preflight.js --env staging --project <YOUR_STAGING_PROJECT_ID>
 ```
 
-Note: If `VITE_API_BASE_URL` uses the default `cloudfunctions.net` hostname containing `/api` (not `us-central1/api` emulator path), inspect any match manually to confirm it is your HTTPS production URL and **not** a loopback emulator URL.
+Note: `gcloud` is not installed on the current local Windows workstation; use **GCP Cloud Shell** (or install Google Cloud SDK) for any `gcloud` commands below, or use the equivalent Firebase / GCP Console UI.
 
 ---
 
@@ -101,12 +114,11 @@ gcloud firestore fields ttls update expireAt --collection-group=rateLimits --ena
 # 4. Deploy Cloud Functions Gen 2 API (scripts/ and test/ are excluded by firebase.json)
 firebase.cmd deploy --only functions:api --project <PROJECT_ID>
 
-# 5. Deploy Hosting (configure firebase.json hosting target/public="frontend/dist" and SPA rewrites before running)
-#    Ensure Security Headers (HSTS, CSP, X-Content-Type-Options, X-Frame-Options) are configured in hosting headers.
+# 5. Deploy Hosting (configured in firebase.json: public="frontend/dist", SPA rewrite, HSTS/CSP security headers)
 firebase.cmd deploy --only hosting --project <PROJECT_ID>
 ```
 
-> **Note:** Current `firebase.json` intentionally does not include a `hosting` block yet (no production deployment has been configured). Add `"hosting": { "public": "frontend/dist", ... }` with SPA rewrites to `/index.html` and security headers during deployment onboarding.
+> **Note:** `firebase.json` Hosting CSP intentionally excludes broad wildcards (`*.firebaseio.com`, `apis.google.com`, `*.cloudfunctions.net`, `*.run.app`, `*.firebaseapp.com`, `*.web.app`). After deploying Functions, add **only** your exact deployed API origin (e.g., `https://<REGION>-<PROJECT_ID>.cloudfunctions.net`) to `connect-src` — and add your project's `authDomain` to `frame-src` only if OAuth popups/redirects are added later. Also confirm all subdomains under your custom domain serve HTTPS before keeping `Strict-Transport-Security: ...; includeSubDomains`. On staging, verify rewritten SPA HTML cache headers with `curl -I https://<DOMAIN>/dashboard/consents`. See [STAGING_SETUP_GUIDE.md](STAGING_SETUP_GUIDE.md) and [OPERATIONS_AND_ROLLBACK.md](OPERATIONS_AND_ROLLBACK.md).
 
 ---
 
@@ -115,8 +127,8 @@ firebase.cmd deploy --only hosting --project <PROJECT_ID>
 Run strictly from a hardened operator terminal with short-lived privileged credentials (never inside Cloud Functions or GitHub Actions):
 
 ```powershell
-cd C:\Users\asmit\LifeCare\functions
-node scripts/bootstrapAdmin.js --uid <AUTH_UID> --confirm-admin-bootstrap
+$env:GCLOUD_PROJECT='<PROJECT_ID>'
+node functions/scripts/bootstrapAdmin.js --uid <AUTH_UID> --confirm-admin-bootstrap
 ```
 
 Confirm:

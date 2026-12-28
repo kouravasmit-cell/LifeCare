@@ -10,6 +10,7 @@ vi.mock('../firebase/firebase', () => ({
 
 import {
   apiRequest,
+  getApiBaseUrl,
   registerUnauthorizedHandler,
 } from './apiClient';
 
@@ -207,5 +208,15 @@ describe('apiClient 401 session & App Check handling (Phase 5H / Final Remediati
       status: 401,
       code: 'auth/id-token-revoked',
     });
+  });
+
+  it('L-4: does not fall back to local Functions emulator URL when VITE_USE_FIREBASE_EMULATORS=false', () => {
+    vi.stubEnv('VITE_API_BASE_URL', '');
+    vi.stubEnv('VITE_USE_FIREBASE_EMULATORS', 'false');
+    try {
+      expect(getApiBaseUrl()).toBe('');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

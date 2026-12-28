@@ -38,10 +38,17 @@ export function getApiBaseUrl() {
     return configured.trim().replace(/\/+$/, '');
   }
 
-  // Local Functions emulator fallback is strictly dev-only so production bundles
-  // never contain loopback emulator endpoints.
-  if (import.meta.env.DEV) {
-    return 'http://127.0.0.1:5001/lifecare-b546d/us-central1/api';
+  // Local Functions emulator fallback is strictly dev-only and disabled when
+  // VITE_USE_FIREBASE_EMULATORS=false so production bundles never contain
+  // loopback emulator endpoints and remote dev never silently hits localhost.
+  if (
+    import.meta.env.DEV &&
+    import.meta.env.VITE_USE_FIREBASE_EMULATORS !== 'false'
+  ) {
+    const devProjectId = (
+      import.meta.env.VITE_FIREBASE_PROJECT_ID || 'lifecare-b546d'
+    ).trim();
+    return `http://127.0.0.1:5001/${encodeURIComponent(devProjectId)}/us-central1/api`;
   }
 
   return '';
