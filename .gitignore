@@ -17,3 +17,6 @@ serviceAccountKey.json
 *.log
 .DS_Store
 .vscode/
+
+# Local independent review export packages (never commit; source originals remain scanned)
+/review/

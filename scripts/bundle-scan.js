@@ -18,7 +18,9 @@ const FORBIDDEN_PATTERNS = [
   { name: 'APPCHECK_DEBUG_LITERAL', re: /FIREBASE_APPCHECK_DEBUG_TOKEN\s*=\s*['"][^'"]+['"]/ },
   { name: 'SERVICE_ACCOUNT_REF', re: /serviceAccountKey/i },
   { name: 'DEMO_LOCAL_API_KEY', re: /demo-lifecare-local-api-key/ },
-  { name: 'PROD_PROJECT_ID_LITERAL', re: /lifecare-b546d/ },
+  { name: 'OPAQUE_CLOUD_RUN_URL', re: /\.a\.run\.app\b/i },
+  { name: 'PROD_PROJECT_ID_LITERAL', re: /lifecare-b546d/i },
+  { name: 'PROD_PROJECT_NUMBER_LITERAL', re: /585872778176/ },
 ];
 
 function scanFiles(targets, { allowProdProjectId = false } = {}) {
@@ -26,7 +28,11 @@ function scanFiles(targets, { allowProdProjectId = false } = {}) {
   for (const { label, fullPath } of targets) {
     const content = fs.readFileSync(fullPath, 'utf8');
     for (const pattern of FORBIDDEN_PATTERNS) {
-      if (allowProdProjectId && pattern.name === 'PROD_PROJECT_ID_LITERAL') {
+      if (
+        allowProdProjectId &&
+        (pattern.name === 'PROD_PROJECT_ID_LITERAL' ||
+          pattern.name === 'PROD_PROJECT_NUMBER_LITERAL')
+      ) {
         continue;
       }
       if (pattern.re.test(content)) {
