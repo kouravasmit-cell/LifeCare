@@ -103,7 +103,7 @@ jobs:
         run: npm --prefix functions test
 
       - name: Validate JSON config files
-        run: node -e "const fs=require('fs'); for (const f of ['firebase.json','firestore.indexes.json','frontend/package.json','functions/package.json']) { JSON.parse(fs.readFileSync(f,'utf8')); console.log('JSON OK:', f); }"
+        run: node -e "const fs=require('fs'); for (const f of ['.firebaserc','firebase.json','firestore.indexes.json','frontend/package.json','functions/package.json']) { JSON.parse(fs.readFileSync(f,'utf8')); console.log('JSON OK:', f); }"
 
       - name: Run deployment preflight unit tests
         run: node --test scripts/preflight.test.js

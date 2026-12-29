@@ -1,7 +1,7 @@
 # LifeCare — Future Deployment, Rollback & Smoke-Test Runbook
 
 **Project:** LifeCare (`lifecare-b546d`)
-**Functions Region:** `us-central1` (`exports.api`, `maxInstances: 10`, `cors: false`)
+**Functions Region:** `asia-south1` (Mumbai — aligned with live Firestore `(default)` database location; `exports.api`, `maxInstances: 10`, `cors: false`)
 **Status:** Preparation guide ONLY. **Do not execute these commands until every blocking item in [PRODUCTION_READINESS_CHECKLIST.md](PRODUCTION_READINESS_CHECKLIST.md) is signed off.**
 
 > **Security Notice:** All placeholders in angle brackets (`<...>`) must be supplied by the deployment operator. Never commit `.env.production`, service account keys, reCAPTCHA private keys, or admin credentials to Git.
@@ -31,7 +31,7 @@ npm.cmd --prefix functions audit --omit=dev
 
 Before deploying, confirm in Firebase / GCP Console:
 - Firebase **Blaze** plan enabled with budget alerts (50% / 90% / 100%).
-- **Firestore Point-in-Time Recovery (PITR)** and scheduled exports configured.
+- **Firestore Delete Protection**, **Point-in-Time Recovery (PITR)**, and scheduled exports configured (live `lifecare-b546d` currently has `DELETE_PROTECTION_DISABLED`, `POINT_IN_TIME_RECOVERY_DISABLED`, and 0 backups/schedules).
 - **reCAPTCHA Enterprise** site key created for the exact production HTTPS domain(s) and registered in **Firebase App Check**.
 - **Authorized Domains** in Firebase Authentication includes the exact production HTTPS domain(s); email verification template / custom SMTP verified.
 - **Cloud Armor / API Gateway** (or equivalent edge rate limiter) planned/configured in front of the `api` endpoint.
@@ -102,14 +102,19 @@ Note: `gcloud` is not installed on the current local Windows workstation; use **
 Always deploy to a **staging** project first, validate completely, and only then target `lifecare-b546d`.
 
 ```powershell
-# 1. Deploy Firestore Rules and composite indexes FIRST
+# 1. Deploy Firestore Rules, composite indexes, AND declarative TTL (fieldOverrides) FIRST
+# WARNING: firestore.indexes.json declares TTL on rateLimits.expireAt (ttl: true, indexes: []).
+# TTL permanently deletes expired rateLimits documents asynchronously; do NOT deploy without approval.
+# Currently only 1 of 10 composite indexes is live on lifecare-b546d (fieldOverrides is empty live).
 firebase.cmd deploy --only firestore:rules,firestore:indexes --project <PROJECT_ID>
 
 # 2. Wait until ALL composite indexes show state=READY before serving traffic
 gcloud firestore indexes composite list --project=<PROJECT_ID>
 
-# 3. Enable Firestore TTL deletion policy on rateLimits.expireAt
-gcloud firestore fields ttls update expireAt --collection-group=rateLimits --enable-ttl --project=<PROJECT_ID>
+# 3. Verify Firestore TTL deletion policy on rateLimits.expireAt is ACTIVE (or enable via gcloud if deploying indexes separately)
+gcloud firestore fields ttls list --project=<PROJECT_ID>
+# (Fallback imperative command if not already activated by firestore.indexes.json:)
+# gcloud firestore fields ttls update expireAt --collection-group=rateLimits --enable-ttl --project=<PROJECT_ID>
 
 # 4. Deploy Cloud Functions Gen 2 API (scripts/ and test/ are excluded by firebase.json)
 firebase.cmd deploy --only functions:api --project <PROJECT_ID>

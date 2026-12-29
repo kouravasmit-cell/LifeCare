@@ -10,7 +10,7 @@
 1. Create a brand-new, isolated Firebase project (for example, pick your own unique `<YOUR_STAGING_PROJECT_ID>` in Firebase Console — do **not** invent or reuse `lifecare-b546d`).
 2. Keep staging Auth users, Firestore data, App Check keys, Domains, and billing alerts completely separate from production.
 3. Use **synthetic test accounts and records only** in staging (never real patient data).
-4. Record the exact Firestore database location/region **at creation time** (cannot be changed later) and verify alignment with `functions/index.js` (`region: 'us-central1'` or your chosen target region — see [OPERATIONS_AND_ROLLBACK.md](OPERATIONS_AND_ROLLBACK.md)).
+4. Record the exact Firestore database location/region **at creation time** (cannot be changed later) and match `functions/index.js` (`region: 'asia-south1'` — Mumbai, aligned with live `lifecare-b546d` `(default)` — see [OPERATIONS_AND_ROLLBACK.md](OPERATIONS_AND_ROLLBACK.md)).
 
 ---
 
@@ -92,6 +92,8 @@ gcloud firestore fields ttls update expireAt \
 # Confirm TTL status (may show CREATING -> ACTIVE)
 gcloud firestore fields ttls list --project=<YOUR_STAGING_PROJECT_ID>
 ```
+
+**Note:** `firestore.indexes.json` now declares `rateLimits.expireAt` TTL (`"ttl": true, "indexes": []`) locally; it is **NOT** active in production (`lifecare-b546d`) yet. Deploying `firestore:indexes` on staging will activate TTL there (permanent deletion of expired rate-limit buckets).
 
 **Console alternative:** Firebase / GCP Console → Firestore → **TTL** → **Create policy** → Collection group: `rateLimits`, Timestamp field: `expireAt`.
 

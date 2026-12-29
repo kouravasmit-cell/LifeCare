@@ -9,7 +9,7 @@
   "scripts": {
     "test": "node --test test/api.test.js test/phase5.test.js",
     "test:rules": "node --test test/rules.test.js",
-    "lint": "node ../frontend/node_modules/eslint/bin/eslint.js --config eslint.config.js index.js src scripts test",
+    "lint": "eslint --config eslint.config.js index.js src scripts test",
     "seed:emulator": "node scripts/seedEmulator.js",
     "bootstrap:admin": "node scripts/bootstrapAdmin.js"
   },
@@ -21,6 +21,7 @@
   },
   "devDependencies": {
     "@firebase/rules-unit-testing": "^6.0.0",
+    "eslint": "^10.15.0",
     "firebase": "^13.5.1"
   }
 }

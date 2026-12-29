@@ -1,7 +1,7 @@
 # LifeCare — Production-Readiness Checklist
 
 **Project:** LifeCare (`lifecare-b546d`)
-**Prepared:** Phase 6 Execution (local config/CI/bundle/preflight complete; **NOT deployed**)
+**Prepared:** Phase 7 P7-2 (local remediation/CI fix/region alignment/declarative TTL complete; **NOT deployed**)
 **Deployment Readiness Verdict:** **NOT READY FOR PRODUCTION** until all items marked **Blocks Deployment: Yes** are completed externally.
 
 > **Important:** Do not deploy Functions, Hosting, or Firestore Rules, do not enable billing, and do not publish credentials until every blocking prerequisite below is reviewed and signed off.
@@ -12,16 +12,16 @@
 
 | # | Area | Current Status | Blocks Deployment? | Billing / External Setup? |
 | --- | --- | --- | --- | --- |
-| 1 | Firebase App Check & reCAPTCHA Enterprise | Code wired; fail-closed default (`REQUIRE_APP_CHECK=true`); no site key provisioned | **Yes** | External provider (Google Cloud / reCAPTCHA Enterprise) |
-| 2 | Firestore TTL for `rateLimits.expireAt` | `expireAt` Timestamp written by store; TTL policy not enabled in GCP | **Yes** (operational/cost hygiene) | GCP / Firestore console action |
+| 1 | Firebase App Check & reCAPTCHA Enterprise | Code wired; backend fail-closed (`REQUIRE_APP_CHECK=true`) + frontend fails closed to `<ConfigErrorScreen />` in non-dev when key missing; no site key provisioned | **Yes** | External provider (Google Cloud / reCAPTCHA Enterprise) |
+| 2 | Firestore TTL for `rateLimits.expireAt` | `expireAt` Timestamp written by store; **declarative `fieldOverrides` (`ttl: true`, `indexes: []`) added locally in `firestore.indexes.json` — NOT enabled in live `lifecare-b546d`** | **Yes** (operational/cost hygiene) | GCP / approved `firestore:indexes` deploy |
 | 3 | Cloud Armor or API Gateway | Not provisioned (in-app Firestore limiter protects authenticated routes only) | **Yes** (for public Internet exposure) | Billing (Cloud Armor / API Gateway / Blaze) |
 | 4 | Firebase Blaze plan & IAM permissions | Not enabled (project remains on current plan; nothing upgraded) | **Yes** | Billing (Blaze plan) + IAM review |
 | 5 | Private Cloud Storage & Storage Rules | Deferred (metadata-only credentials; no `storage.rules` deployed) | **Conditional** (Yes if document uploads required at launch) | Billing (Blaze / GCS) |
 | 6 | Production CORS / `ALLOWED_ORIGINS` | Strict exact `https://`-only parser enforced; unset in production env | **Yes** | Production domain decision + Functions env var |
 | 7 | SMTP & email verification delivery | Server-side enforcement (`REQUIRE_EMAIL_VERIFICATION=true`) & UI banner complete; default Firebase sender only | **Yes** (deliverability & sender domain) | External DNS / SMTP provider (optional custom SMTP) |
 | 8 | External medical council registry | Deferred (manual external verification workflow enforced with method + evidence ref) | **Conditional** (No for manual-review MVP; Yes for automated verification) | External regulatory registry access/contract |
-| 9 | Node.js, Firebase Functions & Java runtime | `.nvmrc`/`.node-version` (`22`) & `.github/workflows/ci.yml` (Node `22` + JDK `25`) added; local host runs Node `v26.15.0` & JDK `21.0.10` (`gcloud` not installed) | **Yes** (CI run & local parity) | None (toolchain config / Cloud Shell) |
-| 10 | Dependency vulnerabilities & upgrades | `frontend/`: `0` advisories; `functions/`: `9` moderate transitive (`uuid <11.1.1`) | **No** (monitored) / **Review before GA** | None (upstream `firebase-functions` upgrade) |
+| 9 | Node.js, Firebase Functions & Java runtime | `.nvmrc`/`.node-version` (`22`) & `.github/workflows/ci.yml` (Node `22` + JDK `25`) added; `f445311` CI failed on `Backend` lint (fixed locally in P7-2A — pending push rerun); local host runs Node `v26.15.0` & JDK `21.0.10` (`gcloud` missing) | **Yes** (live CI rerun & local parity) | None (push + toolchain / Cloud Shell) |
+| 10 | Dependency vulnerabilities & upgrades | `frontend/`: `0` advisories; `functions/`: `8–9` moderate transitive (`uuid <11.1.1`, `GHSA-w5hq-g745-h8pq`; `8` post-`npm ci`, `9` pre-`npm ci` peer traversal) | **No** (monitored) / **Review before GA** | None (upstream `firebase-functions` upgrade) |
 | 11 | Production env vars & secrets | Env-driven `firebaseConfig` (`VITE_FIREBASE_*` fails closed non-dev), `frontend/.env.example`, `functions/.env.example`, and `scripts/preflight.js` ready; real values unset | **Yes** | Environment config / Secret Manager |
 | 12 | Backup, rollback & monitoring procedures | Runbooks written; automated Firestore backups, alerts, and budget alerts not configured | **Yes** | Billing (Cloud Storage exports / Monitoring / Budgets) |
 | 13 | Production smoke tests & security verification | Automated unit/rules/emulator E2E pass locally; no staging/prod run yet | **Yes** (post-deploy gate) | Staging/production environment access |
@@ -52,7 +52,7 @@
 - **Blocks deployment:** **Yes** (strongly required before public Internet launch of healthcare workloads).
 
 ### 4. Firebase Blaze Plan and Required IAM Permissions
-- **Current status:** Project remains on its existing plan; no billing upgrade was performed. `firebase.json` is configured for Firestore rules/indexes and Cloud Functions Gen 2 (`us-central1`, `maxInstances: 10`, `cors: false`, `scripts/` and `test/` excluded from deploy bundle).
+- **Current status:** Project remains on its existing plan; no billing upgrade was performed. `firebase.json` is configured for Firestore rules/indexes and Cloud Functions Gen 2 (`asia-south1`, aligned locally with live Firestore `(default)` in Mumbai; `maxInstances: 10`, `cors: false`, `scripts/` and `test/` excluded from deploy bundle). Live `lifecare-b546d` has only `1` of `10` composite indexes deployed, `DELETE_PROTECTION_DISABLED`, `POINT_IN_TIME_RECOVERY_DISABLED`, `0` backups/schedules, `functions:list` returning error, and a stale `2026-12-10` Hosting release.
 - **What is missing:** Blaze billing account, budget alerts, and least-privilege runtime IAM roles.
 - **Required action:** Link a Blaze billing account, configure strict GCP budget alerts (e.g., 50% / 90% / 100% thresholds) and spend monitoring, grant the Functions runtime service account only required roles (Firestore User, Firebase Auth Admin scoped to custom claims & token revocation, App Check Verifier, Logging Writer), and run `bootstrapAdmin.js` strictly from a locked-down operator workstation using temporary privileged credentials (never committed keys).
 - **Credentials / billing / external setup:** Firebase Blaze billing account, GCP Billing Admin / Project IAM Admin approval.
@@ -96,7 +96,7 @@
 ### 10. Dependency Vulnerabilities and Upgrades
 - **Current status:** Verified via `npm audit --omit=dev`:
   - `frontend/`: **`0` vulnerabilities**
-  - `functions/`: **`9` moderate severity vulnerabilities** (`uuid <11.1.1`, `GHSA-w5hq-g745-h8pq`, transitive via `firebase-admin@13.10.0` / `firebase-functions@6.6.0` → `@google-cloud/firestore`, `@google-cloud/storage`, `gaxios`, `google-gax`, `teeny-request`, `retry-request`).
+  - `functions/`: **`8` moderate** post-`npm ci` (**`9` moderate** pre-`npm ci` when npm included `firebase-functions` via peer traversal), all tracing to `uuid <11.1.1` (`GHSA-w5hq-g745-h8pq`, transitive via `firebase-admin@13.10.0` / `firebase-functions@6.6.0` → `@google-cloud/firestore`, `@google-cloud/storage`, `gaxios`, `google-gax`, `teeny-request`, `retry-request`).
   - **Fix assessment:** `npm audit` recommends a breaking upgrade to `firebase-admin@14.7.0`, which conflicts with `firebase-functions@6.6.0` peer dependencies. No non-breaking patch exists in `firebase-admin@13.x`. LifeCare does not pass untrusted input into `uuid.v4`/RNG seeding in ways exposed by `GHSA-w5hq-g745-h8pq`, though transitive upgrades must still be tracked.
 - **What is missing:** Upstream `firebase-functions` release compatible with `firebase-admin@14` (plus optional Vite bundle code splitting to resolve the ~989 kB main chunk warning).
 - **Required action:** Monitor `firebase-functions` and `firebase-admin` releases, re-run `npm audit --omit=dev` on every release, and upgrade only after running the full backend + rules + multi-emulator E2E suite.
@@ -138,7 +138,7 @@
 ## Non-Blocking Technical Debt / Residual Limitations
 
 - **Residual Auth/Firestore TOCTOU window:** Firebase Auth custom claims and Cloud Firestore do not share a distributed transaction. While `adminGen` / `activeGeneration` fencing and `authSyncVersion` checks ensure revoked admins and stale doctor transitions cannot regain unauthorized backend access, operators performing manual lock recovery must still inspect live Auth custom claims and `tokensValidAfterTime`.
-- **Vite main chunk size warning:** Resolved at app level — Phase 6 code splitting reduced `index-*.js` from ~989.58 kB to **72.22 kB** (`19.14 kB` gzip). Only `firebase-firestore-*.js` remains at `504.98 kB` (`152.65 kB` gzip), ~`5 kB` above Vite's default `500 kB` threshold (kept visible rather than hiding with `chunkSizeWarningLimit`).
-- **See also:** [STAGING_SETUP_GUIDE.md](STAGING_SETUP_GUIDE.md), [CI_CD_GUIDE.md](CI_CD_GUIDE.md), [OPERATIONS_AND_ROLLBACK.md](OPERATIONS_AND_ROLLBACK.md), and [PHASE_6_EXECUTION_PLAN.md](PHASE_6_EXECUTION_PLAN.md).
+- **Vite main chunk size warning:** Resolved completely — Phase 6/7 code splitting reduced `index-*.js` from ~`989.58 kB` to **`75.20 kB` (`19.81 kB` gzip)** and `firebase-firestore-*.js` to **`424.63 kB` (`124.04 kB` gzip)** (zero `>500 kB` warnings without raising `chunkSizeWarningLimit`).
+- **See also:** [PHASE_7_DEPLOYMENT_READINESS_AUDIT.md](PHASE_7_DEPLOYMENT_READINESS_AUDIT.md), [PHASE_7_P2_IMPLEMENTATION_REPORT.md](PHASE_7_P2_IMPLEMENTATION_REPORT.md), [STAGING_SETUP_GUIDE.md](STAGING_SETUP_GUIDE.md), [CI_CD_GUIDE.md](CI_CD_GUIDE.md), [OPERATIONS_AND_ROLLBACK.md](OPERATIONS_AND_ROLLBACK.md), and [PHASE_6_EXECUTION_PLAN.md](PHASE_6_EXECUTION_PLAN.md).
 - **Case-insensitive doctor directory sorting:** `listVerifiedDoctors` orders by `fullName ASC` (case-sensitive UTF-8) for compatibility with existing documents lacking `fullNameLower`; add a `fullNameLower` backfill migration before switching ordering.
 - **Patient portal placeholders:** `Upload Reports` and `Doctor Information` screens remain future feature scope.

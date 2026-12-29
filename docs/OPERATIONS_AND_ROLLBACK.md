@@ -7,9 +7,8 @@
 ## 1. Domain, Region, Scope & Compliance Preparation (`P6-4`)
 
 ### Region Alignment
-- **Current Functions configuration:** [functions/index.js](../functions/index.js) pins `region: 'us-central1'`, `cors: false`, `maxInstances: 10`.
-- **Action required before deploying Functions:** Verify the existing Firestore database location in `lifecare-b546d` (Firebase Console → Project settings → Default GCP resource location). Aligning Cloud Functions Gen 2 in the **same** region (or closest single region to a multi-region Firestore) minimizes cross-region latency and egress cost.
-- **No region change or data migration** was performed during Phase 6.
+- **Current Functions configuration:** [functions/index.js](../functions/index.js) pins `region: 'asia-south1'` (Mumbai), `cors: false`, `maxInstances: 10`.
+- **Verified live Firestore region (`2026-12-29`):** `lifecare-b546d` `(default)` (`STANDARD`, `FIRESTORE_NATIVE`) is located in **`asia-south1` (Mumbai)**. Cloud Functions source was aligned from `us-central1` to `asia-south1` locally in Phase 7 P7-2 (no production deploy or migration occurred). Confirm legal/data-residency requirements for `asia-south1` before deploying Functions.
 
 ### Domain & HTTPS Requirements
 - Exact custom HTTPS domain(s) must be chosen separately for staging and production (**not invented here**).
@@ -30,7 +29,9 @@
 - Writes `expireAt` (`Timestamp`) equal to `resetAtMs + 60_000` ms grace period; clamps negative counters; fails closed (`503` + `Retry-After: 1`) on `ABORTED` transaction contention and missing store in hosted cloud.
 
 ### Enabling Firestore TTL on `rateLimits.expireAt`
-Run via **GCP Cloud Shell** (or local `gcloud` once installed):
+> **Safety Note:** TTL permanently deletes expired documents asynchronously. Declarative TTL (`fieldOverrides` with `"ttl": true, "indexes": []`) is now defined locally in `firestore.indexes.json` — it is **NOT** enabled or deployed in live `lifecare-b546d` yet. Deploying `firebase deploy --only firestore:indexes` will activate it once approved.
+
+Run via **GCP Cloud Shell** (or local `gcloud` once installed) to verify status or activate separately:
 ```bash
 gcloud firestore fields ttls update expireAt \
   --collection-group=rateLimits \

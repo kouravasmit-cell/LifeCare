@@ -19,14 +19,14 @@ LifeCare is a Lifelong Digital Healthcare Record Management System (`lifecare-b5
 
 ### Backend (`functions/`)
 - Node.js (configured `engines.node: "22"`, local host tested on Node 26)
-- Express.js 5 on Firebase Cloud Functions Gen 2 (`onRequest`, `cors: false`, `maxInstances: 10`, `region: "us-central1"`)
+- Express.js 5 on Firebase Cloud Functions Gen 2 (`onRequest`, `cors: false`, `maxInstances: 10`, `region: "asia-south1"` — aligned with live Firestore `(default)` in Mumbai)
 - `firebase-admin@13.10.0` (Auth, Firestore, App Check verifier) & `firebase-functions@6.6.0`
 - Node.js built-in test runner (`node --test`), `@firebase/rules-unit-testing`, ESLint
 
 ## 3. System Architecture & Security Boundaries
 
-- **Development (`import.meta.env.DEV === true`):** `frontend/src/firebase/firebase.js` connects to local Auth (`127.0.0.1:9099`) and Firestore (`127.0.0.1:8080`) emulators; `frontend/src/services/apiClient.js` defaults to `http://127.0.0.1:5001/lifecare-b546d/us-central1/api`.
-- **Production Builds (`import.meta.env.DEV === false`):** Vite strips all loopback emulator endpoints from `frontend/dist/`; API calls require `VITE_API_BASE_URL` and fail closed (`503 api_unconfigured`) when unset.
+- **Development (`import.meta.env.DEV === true`):** `frontend/src/firebase/firebase.js` connects to local Auth (`127.0.0.1:9099`) and Firestore (`127.0.0.1:8080`) emulators; `frontend/src/services/apiClient.js` defaults to `http://127.0.0.1:5001/lifecare-b546d/asia-south1/api` (unless `VITE_USE_FIREBASE_EMULATORS=false`).
+- **Production Builds (`import.meta.env.DEV === false`):** Vite strips all loopback emulator endpoints from `frontend/dist/`; API calls require `VITE_API_BASE_URL` and fail closed (`503 api_unconfigured`) when unset, and missing `VITE_FIREBASE_*` or `VITE_RECAPTCHA_ENTERPRISE_SITE_KEY` fails closed to `<ConfigErrorScreen />`.
 - **Direct Client-to-Firestore Access:** Strictly limited to patient-owned `users/{uid}`, patient-owned `medicalRecords/{recordId}`, doctor self-read `doctors/{uid}`, patient self-read `patientConsents/{consentId}`, and verified-only `doctorDirectory/{doctorUid}`. Doctors can **never** read `medicalRecords` or `patientConsents` directly via the client SDK.
 - **Trusted Backend API (`functions/src/app.js`):**
   - Security headers (`X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cache-Control: no-store`) set before `cors()` and `express.json({ limit: '32kb' })`.
@@ -60,6 +60,7 @@ LifeCare is a Lifelong Digital Healthcare Record Management System (`lifecare-b5
 - `doctors`: `(status ASC, createdAt DESC)`
 - `patientConsents`: `(patientUid ASC, createdAt DESC)`, `(doctorUid ASC, status ASC)`, and `(doctorUid ASC, status ASC, createdAt DESC)`
 - `auditLogs`: `(eventType ASC, timestamp DESC)`, `(doctorUid ASC, timestamp DESC)`, and `(patientUid ASC, timestamp DESC)`
+- Declarative TTL (`fieldOverrides`): `rateLimits.expireAt` (`ttl: true`, `indexes: []`) — declared locally in `firestore.indexes.json` (**NOT** deployed or enabled in production `lifecare-b546d` yet)
 
 ### Server-Side Cursor Pagination (`functions/src/lib/pagination.js`)
 Bounded (`limit` 1..100) document-ID cursor pagination via `startAfter(cursorSnap)` (with server-side ownership and filter validation; rejects invalid/cross-tenant/cross-filter cursors with `400 invalid_cursor`) is enforced on `/admin/verification-requests`, `/admin/audit-logs`, `/audit/me`, `/consents/patient`, `/doctors/verified` (bounded scan ordered by `fullName asc`), `/doctor/patients` (bounded scan skipping expired/missing consents so intermediate pages are not empty), and `/doctor/patients/:patientUid/records` (`categories` indexed query and `records` globally sorted `createdAt desc`). Patient direct SDK `getMedicalRecordsPage` enforces `startAfter` + `limit(pageSize + 1)` (max `100`) with `"Load More"` UI controls across all portals.

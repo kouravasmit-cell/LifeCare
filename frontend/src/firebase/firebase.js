@@ -7,7 +7,7 @@ import {
 import { getAuth, connectAuthEmulator } from 'firebase/auth';
 import { getFirestore, connectFirestoreEmulator } from 'firebase/firestore';
 
-import { resolveFirebaseConfig } from './firebaseConfig';
+import { resolveAppCheckSiteKey, resolveFirebaseConfig } from './firebaseConfig';
 
 // Dev-only fallback values live inside an import.meta.env.DEV branch so Vite/
 // Rolldown completely removes them from staging and production bundles.
@@ -91,19 +91,23 @@ if (!firebaseConfigError) {
 }
 
 if (!firebaseConfigError && appInstance) {
-  // Optional Firebase App Check (reCAPTCHA Enterprise).
+  // Firebase App Check (reCAPTCHA Enterprise): required in non-dev builds so
+  // missing configuration fails closed to ConfigErrorScreen instead of silently
+  // booting with App Check disabled. Local dev/emulator remains optional.
   // Never invent a fake site key or enable debug tokens in production builds.
-  const recaptchaEnterpriseSiteKey = (
-    import.meta.env.VITE_RECAPTCHA_ENTERPRISE_SITE_KEY || ''
-  ).trim();
   appCheckInstance = globalThis.__lifecareAppCheckInstance || null;
-  if (!appCheckInstance && recaptchaEnterpriseSiteKey) {
+  if (!appCheckInstance) {
     try {
-      appCheckInstance = initializeAppCheck(appInstance, {
-        provider: new ReCaptchaEnterpriseProvider(recaptchaEnterpriseSiteKey),
-        isTokenAutoRefreshEnabled: true,
+      const recaptchaEnterpriseSiteKey = resolveAppCheckSiteKey(import.meta.env, {
+        requireSiteKey: !import.meta.env.DEV,
       });
-      globalThis.__lifecareAppCheckInstance = appCheckInstance;
+      if (recaptchaEnterpriseSiteKey) {
+        appCheckInstance = initializeAppCheck(appInstance, {
+          provider: new ReCaptchaEnterpriseProvider(recaptchaEnterpriseSiteKey),
+          isTokenAutoRefreshEnabled: true,
+        });
+        globalThis.__lifecareAppCheckInstance = appCheckInstance;
+      }
     } catch (error) {
       authInstance = null;
       dbInstance = null;

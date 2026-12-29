@@ -7,6 +7,8 @@
 **Production Launch Readiness Verdict (`P6-10`):** **`NOT READY FOR PRODUCTION`**
 **Final Audit Status:** **`PASS WITH CONDITIONS`** (`0` Critical, `0` High, `0` Medium; all `M-1`–`M-4`, `L-1`–`L-6`, and `F-1`–`F-4` cleanup items remediated locally)
 
+> **Post-Phase-6 Addendum (Phase 7 P7-2, `2026-12-29`):** Original Phase 6 snapshot values are preserved below for audit traceability. Subsequent facts: (1) Phase 6 was committed and pushed to `main` as `f445311f7e52c229b8e00cb920785ebe612221c8`; (2) GitHub Actions run `52311028223` on `f445311` passed `Hygiene`, `Frontend`, and `Firestore Rules Emulator` (Node `22` + Temurin JDK `25`) and failed `Backend` at `Lint backend` (fixed locally in P7-2A — pending push for rerun); (3) `npm audit --omit=dev` in `functions/` reported `9` moderate before and `8` moderate after `npm ci` on `2026-12-29` (same single `uuid <11.1.1` / `GHSA-w5hq-g745-h8pq` advisory depending on `firebase-functions` peer traversal); (4) local Cloud Functions region was aligned to `asia-south1` (Mumbai) in P7-2C to match live Firestore `(default)`.
+
 ---
 
 ## 1. Task-by-Task Summary (P6-1 through P6-10)

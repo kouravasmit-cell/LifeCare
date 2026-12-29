@@ -50,4 +50,18 @@ export function resolveFirebaseConfig(env = {}, devDefaults = null) {
   return config;
 }
 
+export function resolveAppCheckSiteKey(env = {}, { requireSiteKey = false } = {}) {
+  const siteKey = readTrimmed(env, 'VITE_RECAPTCHA_ENTERPRISE_SITE_KEY');
+  if (siteKey) {
+    return siteKey;
+  }
+  if (requireSiteKey) {
+    throw new Error(
+      'Missing required App Check configuration variable: VITE_RECAPTCHA_ENTERPRISE_SITE_KEY. ' +
+        'Staging and production builds must configure reCAPTCHA Enterprise App Check.',
+    );
+  }
+  return '';
+}
+
 export { REQUIRED_FIREBASE_ENV_KEYS };

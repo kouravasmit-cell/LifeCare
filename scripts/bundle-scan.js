@@ -11,7 +11,7 @@ const FORBIDDEN_PATTERNS = [
   { name: 'LOCALHOST_FUNCTIONS_EMULATOR', re: /localhost:5001/i },
   { name: 'LOCALHOST_FIRESTORE_EMULATOR', re: /localhost:8080/i },
   { name: 'LOCALHOST_AUTH_EMULATOR', re: /localhost:9099/i },
-  { name: 'EMULATOR_API_PATH', re: /us-central1\/api/ },
+  { name: 'EMULATOR_API_PATH', re: /\/(?:us-central1|asia-south1)\/api\b/ },
   { name: 'PRIVATE_KEY_HEADER', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
   { name: 'LOCAL_SEED_ADMIN_PASSWORD', re: /LocalAdminOnly/ },
   { name: 'LOCAL_SEED_DOCTOR_PASSWORD', re: /LocalDoctorOnly/ },

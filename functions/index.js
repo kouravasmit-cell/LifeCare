@@ -26,8 +26,9 @@ const app = createApiApp({
   FieldValue,
   Timestamp,
   // Shared transactional Firestore rate-limit store across maxInstances > 1.
-  // Enable a Firestore TTL policy on `rateLimits.expireAt` in GCP Console and
-  // add Cloud Armor / API Gateway edge limiting before high-volume launch.
+  // TTL policy for `rateLimits.expireAt` is declared locally in firestore.indexes.json
+  // (NOT deployed/enabled in production yet). Add Cloud Armor / API Gateway edge
+  // limiting before high-volume launch.
   rateLimitStore: createFirestoreRateLimitStore({
     db,
     FieldValue,
@@ -37,7 +38,8 @@ const app = createApiApp({
 
 exports.api = onRequest(
   {
-    region: 'us-central1',
+    // Aligned with live Firestore (default) database location (asia-south1, Mumbai).
+    region: 'asia-south1',
     // Disable wrapper-level CORS so Express environment-aware CORS is enforced.
     cors: false,
     maxInstances: 10,

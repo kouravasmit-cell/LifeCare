@@ -48,7 +48,7 @@ export function getApiBaseUrl() {
     const devProjectId = (
       import.meta.env.VITE_FIREBASE_PROJECT_ID || 'lifecare-b546d'
     ).trim();
-    return `http://127.0.0.1:5001/${encodeURIComponent(devProjectId)}/us-central1/api`;
+    return `http://127.0.0.1:5001/${encodeURIComponent(devProjectId)}/asia-south1/api`;
   }
 
   return '';

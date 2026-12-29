@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { ConfigErrorScreen } from '../components/auth/ConfigErrorScreen';
 import {
   REQUIRED_FIREBASE_ENV_KEYS,
+  resolveAppCheckSiteKey,
   resolveFirebaseConfig,
 } from './firebaseConfig';
 
@@ -84,5 +85,24 @@ describe('resolveFirebaseConfig & ConfigErrorScreen (P6-1 / M-4 / L-3)', () => {
     });
     rerender(createElement(ConfigErrorScreen, { error: initErr }));
     expect(screen.getByRole('alert')).toHaveTextContent(/LifeCare Initialization Error/);
+  });
+
+  it('P7-2C: resolveAppCheckSiteKey fails closed when required and stays optional in dev', () => {
+    expect(resolveAppCheckSiteKey({}, { requireSiteKey: false })).toBe('');
+    expect(
+      resolveAppCheckSiteKey(
+        { VITE_RECAPTCHA_ENTERPRISE_SITE_KEY: '  synthetic-site-key  ' },
+        { requireSiteKey: true },
+      ),
+    ).toBe('synthetic-site-key');
+    expect(() => resolveAppCheckSiteKey({}, { requireSiteKey: true })).toThrow(
+      /VITE_RECAPTCHA_ENTERPRISE_SITE_KEY/,
+    );
+    expect(() =>
+      resolveAppCheckSiteKey(
+        { VITE_RECAPTCHA_ENTERPRISE_SITE_KEY: '   ' },
+        { requireSiteKey: true },
+      ),
+    ).toThrow(/VITE_RECAPTCHA_ENTERPRISE_SITE_KEY/);
   });
 });

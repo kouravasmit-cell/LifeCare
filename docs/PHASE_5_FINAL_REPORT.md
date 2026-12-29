@@ -7,6 +7,8 @@
 **Final Audit Verdict:** **PASS WITH CONDITIONS** (`0` Critical, `0` High, `0` unresolved Medium code-level findings; external production infrastructure prerequisites remain)
 **Deployment Readiness Verdict:** **NOT READY FOR PRODUCTION DEPLOYMENT** (see [PRODUCTION_READINESS_CHECKLIST.md](PRODUCTION_READINESS_CHECKLIST.md))
 
+> **Historical Reconciliation Note (Phase 7 P7-2, `2026-12-29`):** Original Phase 5 verification outputs are preserved below as historical evidence. Subsequent verified updates: (1) `npm audit --omit=dev` in `functions/` fluctuates between **`8` and `9` moderate** transitive advisories depending on whether npm counts `firebase-functions` (peer-referencing `firebase-admin`) in the chain — two same-session runs on `2026-12-29` reported `9` before and `8` after `npm ci` (same single `uuid <11.1.1` / `GHSA-w5hq-g745-h8pq` advisory); (2) Phase 6 code splitting superseded the `989.58 kB` single-chunk warning; (3) Phase 7 P7-2 aligned local Cloud Functions region from `us-central1` to `asia-south1` (Mumbai) to match live Firestore `(default)`.
+
 ---
 
 ## 1. Executive Summary

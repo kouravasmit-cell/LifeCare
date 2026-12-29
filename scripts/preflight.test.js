@@ -18,7 +18,7 @@ function validEnv(projectId) {
     VITE_FIREBASE_STORAGE_BUCKET: `${projectId}.firebasestorage.app`,
     VITE_FIREBASE_MESSAGING_SENDER_ID: '123456789012',
     VITE_FIREBASE_APP_ID: '1:123456789012:web:abc123def456',
-    VITE_API_BASE_URL: `https://us-central1-${projectId}.cloudfunctions.net/api`,
+    VITE_API_BASE_URL: `https://asia-south1-${projectId}.cloudfunctions.net/api`,
     VITE_RECAPTCHA_ENTERPRISE_SITE_KEY: 'synthetic-site-key-value',
     ALLOWED_ORIGINS: `https://app-${projectId}.web.app`,
     REQUIRE_APP_CHECK: 'true',
@@ -275,6 +275,40 @@ describe('deployment preflight & bundle scan (P6-3 / M-1 / L-2 / L-6)', () => {
       assert.equal(res.findings.some((f) => f.file === 'index.html' && f.rule === 'PROD_PROJECT_ID_LITERAL'), true);
       assert.equal(res.findings.some((f) => f.file === 'assets/app.js' && f.rule === 'DEMO_LOCAL_API_KEY'), true);
       assert.equal(res.findings.some((f) => f.file === 'assets/app.css' && f.rule === 'LOOPBACK_IPV4'), true);
+    } finally {
+      fs.rmSync(tmpDist, { recursive: true, force: true });
+    }
+  });
+
+  it('P7-2C: EMULATOR_API_PATH catches both us-central1/api and asia-south1/api without flagging deployed asia-south1 URLs', () => {
+    const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), 'lifecare-dist-reg-'));
+    try {
+      fs.mkdirSync(path.join(tmpDist, 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDist, 'index.html'), '<title>LifeCare</title>');
+      fs.writeFileSync(
+        path.join(tmpDist, 'assets', 'prod.js'),
+        'const url="https://asia-south1-lifecare-stg-test.cloudfunctions.net/api";',
+      );
+      const cleanRes = scanDistDirectory(tmpDist);
+      assert.equal(cleanRes.findings.length, 0);
+
+      fs.writeFileSync(
+        path.join(tmpDist, 'assets', 'emu-asia.js'),
+        'const url="/lifecare-stg-test/asia-south1/api";',
+      );
+      fs.writeFileSync(
+        path.join(tmpDist, 'assets', 'emu-us.js'),
+        'const url="/lifecare-stg-test/us-central1/api";',
+      );
+      const hitRes = scanDistDirectory(tmpDist);
+      assert.equal(
+        hitRes.findings.some((f) => f.file === 'assets/emu-asia.js' && f.rule === 'EMULATOR_API_PATH'),
+        true,
+      );
+      assert.equal(
+        hitRes.findings.some((f) => f.file === 'assets/emu-us.js' && f.rule === 'EMULATOR_API_PATH'),
+        true,
+      );
     } finally {
       fs.rmSync(tmpDist, { recursive: true, force: true });
     }

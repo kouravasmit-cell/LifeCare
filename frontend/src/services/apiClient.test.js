@@ -219,4 +219,17 @@ describe('apiClient 401 session & App Check handling (Phase 5H / Final Remediati
       vi.unstubAllEnvs();
     }
   });
+
+  it('P7-2C: uses asia-south1 in local dev Functions emulator fallback when emulators are enabled', () => {
+    vi.stubEnv('VITE_API_BASE_URL', '');
+    vi.stubEnv('VITE_USE_FIREBASE_EMULATORS', 'true');
+    vi.stubEnv('VITE_FIREBASE_PROJECT_ID', 'lifecare-b546d');
+    try {
+      expect(getApiBaseUrl()).toBe(
+        'http://127.0.0.1:5001/lifecare-b546d/asia-south1/api',
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

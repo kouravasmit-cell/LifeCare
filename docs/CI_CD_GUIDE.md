@@ -24,15 +24,15 @@ Triggers on `push` and `pull_request` targeting `main`, with **read-only** `perm
    - `npm --prefix frontend run lint`
    - `npm --prefix frontend run test`
    - `npm --prefix frontend run build` using **synthetic non-deployable CI-only `VITE_FIREBASE_*` placeholders** (`demo-lifecare-ci`) and `VITE_API_BASE_URL=https://ci-smoke.invalid/api`
-   - `node scripts/bundle-scan.js` (scans `frontend/dist/index.html` + `assets/*.{js,css}` for emulator URLs, `lifecare-b546d`, `demo-lifecare-local-api-key`, private keys, seed passwords, debug tokens, service account refs)
+   - `node scripts/bundle-scan.js` (scans `frontend/dist/index.html` + `assets/*.{js,css}` for emulator URLs including `/us-central1/api` and `/asia-south1/api`, `lifecare-b546d`, `demo-lifecare-local-api-key`, private keys, seed passwords, debug tokens, service account refs)
    - `npm --prefix frontend audit --omit=dev --audit-level=high`
 3. **`backend` job (Node `22`):**
    - `npm ci --prefix functions`
-   - `npm --prefix functions run lint`
+   - `npm --prefix functions run lint` *(standalone `eslint@10.15.0` devDependency in `functions/package.json` as of Phase 7 P7-2A — fixes the `f445311` CI failure caused by referencing `../frontend/node_modules/eslint/bin/eslint.js`)*
    - `npm --prefix functions test`
-   - JSON validation (`firebase.json`, `firestore.indexes.json`, `frontend/package.json`, `functions/package.json`)
+   - JSON validation (`.firebaserc`, `firebase.json`, `firestore.indexes.json`, `frontend/package.json`, `functions/package.json`)
    - `node --test scripts/preflight.test.js`
-   - `npm --prefix functions audit --omit=dev --audit-level=high` (plus informational full audit output so the tracked `9` moderate `uuid` advisories stay visible)
+   - `npm --prefix functions audit --omit=dev --audit-level=high` (plus informational full audit output so the tracked `8–9` moderate `uuid` advisories stay visible)
 4. **`firestore-rules` job (Node `22` + Temurin JDK `25`):**
    - `npm ci --prefix functions`
    - Installs pinned `firebase-tools@15.39.0`
@@ -50,7 +50,7 @@ Do **not** add an automated deploy job until:
 
 ## 3. Local Tooling Scripts
 
-- **Bundle scan:** `node scripts/bundle-scan.js` (scans `frontend/dist/assets/*.{js,css}` for loopback/emulator URLs, private keys, local seed passwords, App Check debug literals, and `serviceAccountKey` refs).
+- **Bundle scan:** `node scripts/bundle-scan.js` (scans `frontend/dist/index.html` and `frontend/dist/assets/*.{js,css}` for loopback/emulator URLs including `/us-central1/api` and `/asia-south1/api`, `lifecare-b546d`, `demo-lifecare-local-api-key`, private keys, local seed passwords, App Check debug literals, and `serviceAccountKey` refs; does **not** flag legitimate `https://asia-south1-<projectId>.cloudfunctions.net/api` URLs).
 - **Deployment preflight (read-only; never deploys):**
   ```powershell
   node scripts/preflight.js --env staging --project <YOUR_STAGING_PROJECT_ID>
@@ -69,24 +69,24 @@ Do **not** add an automated deploy job until:
 
 Verified via `npm audit --omit=dev`:
 - **`frontend/`:** **`0` vulnerabilities** (`firebase@13.5.0`, `react@19.3.1`, `vite@8.4.2`, `vitest@5.1.2`).
-- **`functions/`:** **`9` moderate vulnerabilities**, all tracing to **`uuid@9.0.1`** (`uuid <11.1.1`, `GHSA-w5hq-g745-h8pq`) transitively required by **`firebase-admin@13.10.0`** (`gaxios`, `google-gax`, `@google-cloud/firestore`, `teeny-request`, `@google-cloud/storage`, `retry-request`, `firebase-admin`, `firebase-functions`, `uuid`).
+- **`functions/`:** **`8` moderate** post-`npm ci` (earlier same-session run reported **`9` moderate** when npm included `firebase-functions` via peer traversal), all tracing to the single **`uuid@9.0.1`** advisory (`uuid <11.1.1`, `GHSA-w5hq-g745-h8pq`) transitively required by **`firebase-admin@13.10.0`** (`gaxios`, `google-gax`, `@google-cloud/firestore`, `teeny-request`, `@google-cloud/storage`, `retry-request`, `firebase-admin`, `uuid`, and optionally `firebase-functions`).
   - **Why not upgraded now:** Direct inspection of `functions/node_modules/firebase-functions/package.json` confirms `firebase-functions@6.6.0` declares `peerDependencies: { "firebase-admin": "^11.10.0 || ^12.0.0 || ^13.0.0" }`. Installing `firebase-admin@14.7.0` breaks peer compatibility and introduces a major breaking SDK change.
   - **Decision:** Do **not** force `--force` or override `uuid` blindly across major versions (`uuid@9` CJS vs `uuid@11` ESM/export changes). Track upstream `firebase-functions` releases adding `firebase-admin@^14.0.0` support; upgrade in a dedicated branch and re-run the entire backend, rules, and multi-emulator E2E suite.
-  - **CI gate:** `--audit-level=high` blocks any new High/Critical advisories while the informational audit prints the tracked `9` moderate advisories.
+  - **CI gate:** `--audit-level=high` blocks any new High/Critical advisories while the informational audit prints the tracked `8–9` moderate advisories.
 
 ---
 
-## 5. Bundle Optimization Summary (`P6-3`)
+## 5. Bundle Optimization Summary (`P6-3` / Updated `P7-2E`)
 
 Configured in [frontend/vite.config.js](../frontend/vite.config.js) via Vite 8 / Rolldown `build.rolldownOptions.output.codeSplitting.groups` (zero new dependencies; all routes and auth flows preserved):
 
-| Chunk | Phase 5 Baseline | Phase 6 After Splitting |
+| Chunk | Phase 5 Baseline | Phase 7 P7-2E Verified (`npm run build`) |
 | --- | --- | --- |
-| Main app entry (`index-*.js`) | `989.58 kB` (`297.86 kB` gzip) | **`72.22 kB` (`19.14 kB` gzip)** (`-92.7%`) |
-| `firebase-core-*.js` | Bundled in `index` | `13.84 kB` (`4.83 kB` gzip) |
-| `firebase-auth-*.js` | Bundled in `index` | `87.38 kB` (`25.69 kB` gzip) |
+| Main app entry (`index-*.js`) | `989.58 kB` (`297.86 kB` gzip) | **`75.20 kB` (`19.81 kB` gzip)** (`-92.4%`) |
+| `firebase-core-*.js` | Bundled in `index` | `102.98 kB` (`35.67 kB` gzip) |
+| `firebase-auth-*.js` | Bundled in `index` | `87.39 kB` (`25.68 kB` gzip) |
 | `react-vendor-*.js` | Bundled in `index` | `311.44 kB` (`98.40 kB` gzip) |
-| `firebase-firestore-*.js` | Bundled in `index` | `504.98 kB` (`152.65 kB` gzip) |
-| Total build time | `465ms` | `286ms` |
+| `firebase-firestore-*.js` | Bundled in `index` | **`424.63 kB` (`124.04 kB` gzip)** |
+| Total build time | `465ms` | `805ms` (**zero `>500 kB` warnings**) |
 
-*(Firestore SDK alone is `504.98 kB` minified, ~`5 kB` above Vite's `500 kB` default threshold. Rather than hiding the warning by raising `chunkSizeWarningLimit`, it remains documented honestly; app deployments now invalidate only the `72.22 kB` `index` chunk instead of re-downloading React and Firebase.)*
+*(All chunks are now strictly under Vite's `500 kB` default threshold — zero circular chunk imports and zero warnings without raising `chunkSizeWarningLimit`. Live GitHub Actions rerun for commit `f445311` failed at `Backend` `Lint backend` on run `52311028223`; the P7-2A fix passed locally after clean `npm ci --prefix functions` and awaits push for live CI confirmation.)*
