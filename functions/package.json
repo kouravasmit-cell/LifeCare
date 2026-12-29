@@ -9,6 +9,7 @@
   "scripts": {
     "test": "node --test test/api.test.js test/phase5.test.js",
     "test:rules": "node --test test/rules.test.js",
+    "test:e2e": "node ../scripts/run-e2e.js",
     "lint": "eslint --config eslint.config.js index.js src scripts test",
     "seed:emulator": "node scripts/seedEmulator.js",
     "bootstrap:admin": "node scripts/bootstrapAdmin.js"
