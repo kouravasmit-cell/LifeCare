@@ -93,13 +93,24 @@ function makeTempProject({
     path.join(dir, 'firebase.json'),
     JSON.stringify({
       firestore: { rules: 'firestore.rules', indexes: 'firestore.indexes.json' },
-      functions: [{ source: 'functions', ignore: ['scripts'] }],
+      functions: [{ source: 'functions', ignore: ['node_modules', 'test', 'scripts'] }],
       hosting,
     }),
   );
   fs.writeFileSync(
     path.join(dir, 'firestore.indexes.json'),
-    JSON.stringify({ indexes: [{ collectionGroup: 'auditLogs', fields: [] }] }),
+    JSON.stringify({
+      indexes: [
+        {
+          collectionGroup: 'auditLogs',
+          queryScope: 'COLLECTION',
+          fields: [
+            { fieldPath: 'eventType', order: 'ASCENDING' },
+            { fieldPath: 'timestamp', order: 'DESCENDING' },
+          ],
+        },
+      ],
+    }),
   );
   if (firebaseRc) {
     fs.writeFileSync(path.join(dir, '.firebaserc'), JSON.stringify(firebaseRc));
@@ -1487,6 +1498,252 @@ describe('deployment preflight & bundle scan (P6-3 / M-1 / L-2 / L-6 / P7-3B / P
       assert.equal(rValid.ok, true, JSON.stringify(rValid.errors));
     } finally {
       for (const d of Object.values(dirs)) {
+        fs.rmSync(d, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('P8-3 / P8-6: enforces bidirectional staging/prod isolation, Hosting targets, prod project number, placeholders, indexes, and Functions config', () => {
+    const makeTargetedProject = ({ rc, hostingArr, fnIgnore = ['node_modules', 'test', 'scripts'], fnIndexJs = null, indexes = null, fnEnv = '' }) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lifecare-p8-'));
+      fs.mkdirSync(path.join(dir, 'functions'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'firebase.json'),
+        JSON.stringify({
+          firestore: { rules: 'firestore.rules', indexes: 'firestore.indexes.json' },
+          functions: [{ source: 'functions', ignore: fnIgnore }],
+          hosting: hostingArr,
+        }),
+      );
+      fs.writeFileSync(
+        path.join(dir, 'firestore.indexes.json'),
+        JSON.stringify(
+          indexes || {
+            indexes: [
+              {
+                collectionGroup: 'auditLogs',
+                queryScope: 'COLLECTION',
+                fields: [
+                  { fieldPath: 'eventType', order: 'ASCENDING' },
+                  { fieldPath: 'timestamp', order: 'DESCENDING' },
+                ],
+              },
+            ],
+          },
+        ),
+      );
+      fs.writeFileSync(path.join(dir, '.firebaserc'), JSON.stringify(rc));
+      if (fnIndexJs !== null) {
+        fs.writeFileSync(path.join(dir, 'functions', 'index.js'), fnIndexJs);
+      }
+      if (fnEnv) {
+        const proj = fnEnv.proj;
+        fs.writeFileSync(path.join(dir, 'functions', `.env.${proj}`), fnEnv.body);
+      }
+      return dir;
+    };
+
+    const stgId = 'lifecare-stg-iso';
+    const validTargetsHosting = [
+      {
+        target: 'staging',
+        public: 'frontend/dist',
+        rewrites: [{ source: '**', destination: '/index.html' }],
+        headers: [
+          {
+            source: '**',
+            headers: [
+              {
+                key: 'Content-Security-Policy',
+                value: `default-src 'self'; connect-src 'self' https://asia-south1-${stgId}.cloudfunctions.net`,
+              },
+            ],
+          },
+        ],
+      },
+      {
+        target: 'production',
+        public: 'frontend/dist',
+        rewrites: [{ source: '**', destination: '/index.html' }],
+        headers: [
+          {
+            source: '**',
+            headers: [
+              {
+                key: 'Content-Security-Policy',
+                value: `default-src 'self'; connect-src 'self' https://asia-south1-${PRODUCTION_PROJECT_ID}.cloudfunctions.net`,
+              },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const validTargetedRc = {
+      projects: { production: PRODUCTION_PROJECT_ID, staging: stgId },
+      targets: {
+        [stgId]: { hosting: { staging: [stgId] } },
+        [PRODUCTION_PROJECT_ID]: { hosting: { production: [PRODUCTION_PROJECT_ID] } },
+      },
+    };
+
+    const dirs = [
+      // 0: valid isolated staging + production targeted config
+      makeTargetedProject({
+        rc: validTargetedRc,
+        hostingArr: validTargetsHosting,
+        fnIndexJs: "exports.api = onRequest({ region: 'asia-south1', cors: false }, app);",
+        fnEnv: {
+          proj: stgId,
+          body: `ALLOWED_ORIGINS=https://${stgId}.web.app\nREQUIRE_APP_CHECK=true\nREQUIRE_EMAIL_VERIFICATION=true\n`,
+        },
+      }),
+      // 1: valid production targeted config (separate env file)
+      makeTargetedProject({
+        rc: validTargetedRc,
+        hostingArr: validTargetsHosting,
+        fnIndexJs: "exports.api = onRequest({ region: 'asia-south1', cors: false }, app);",
+        fnEnv: {
+          proj: PRODUCTION_PROJECT_ID,
+          body: `ALLOWED_ORIGINS=https://${PRODUCTION_PROJECT_ID}.web.app\nREQUIRE_APP_CHECK=true\nREQUIRE_EMAIL_VERIFICATION=true\n`,
+        },
+      }),
+      // 2: missing staging target mapping in .firebaserc & shared site ID
+      makeTargetedProject({
+        rc: {
+          projects: { production: PRODUCTION_PROJECT_ID, staging: stgId },
+          targets: {
+            [stgId]: { hosting: { staging: [PRODUCTION_PROJECT_ID] } },
+            [PRODUCTION_PROJECT_ID]: { hosting: { production: [PRODUCTION_PROJECT_ID], staging: [stgId] } },
+          },
+        },
+        hostingArr: validTargetsHosting,
+        fnEnv: {
+          proj: stgId,
+          body: `ALLOWED_ORIGINS=https://${stgId}.web.app\nREQUIRE_APP_CHECK=true\nREQUIRE_EMAIL_VERIFICATION=true\n`,
+        },
+      }),
+      // 3: bad indexes + bad functions/index.js + missing ignore + placeholder CSP
+      makeTargetedProject({
+        rc: {
+          projects: { production: PRODUCTION_PROJECT_ID, staging: stgId },
+          targets: { [stgId]: { hosting: { staging: [stgId] } } },
+        },
+        hostingArr: [
+          {
+            target: 'staging',
+            public: 'frontend/dist',
+            rewrites: [],
+            headers: [
+              {
+                source: '**',
+                headers: [
+                  {
+                    key: 'Content-Security-Policy',
+                    value: "default-src 'self'; connect-src 'self' https://<STAGING_API_ORIGIN_PLACEHOLDER>",
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        fnIgnore: ['scripts'],
+        fnIndexJs: "// region: 'asia-south1', cors: false\nexports.api = onRequest({ region: 'us-central1', cors: true }, app);",
+        indexes: { indexes: [{ collectionGroup: 'auditLogs', queryScope: 'INVALID', fields: [] }], fieldOverrides: 'bad' },
+        fnEnv: {
+          proj: stgId,
+          body: `ALLOWED_ORIGINS=https://${stgId}.web.app\nREQUIRE_APP_CHECK=true\nREQUIRE_EMAIL_VERIFICATION=true\n`,
+        },
+      }),
+      // 4: real repo check — must fail closed for BOTH staging and production (unconfigured targets & placeholder API)
+    ];
+
+    try {
+      const okStg = runPreflight({
+        argv: ['--env', 'staging', '--project', stgId],
+        env: { ...validEnv(stgId, '987654321098'), ALLOWED_ORIGINS: `https://${stgId}.web.app` },
+        rootDir: dirs[0],
+        _internalSkipBundleScan: true,
+      });
+      assert.equal(okStg.ok, true, JSON.stringify(okStg.errors));
+
+      const okProd = runPreflight({
+        argv: ['--env', 'production', '--project', PRODUCTION_PROJECT_ID],
+        env: {
+          ...validEnv(PRODUCTION_PROJECT_ID, PRODUCTION_PROJECT_NUMBER),
+          ALLOWED_ORIGINS: `https://${PRODUCTION_PROJECT_ID}.web.app`,
+        },
+        rootDir: dirs[1],
+        _internalSkipBundleScan: true,
+      });
+      assert.equal(okProd.ok, true, JSON.stringify(okProd.errors));
+
+      // Staging identifier rejected in production
+      const stgInProd = runPreflight({
+        argv: ['--env', 'production', '--project', PRODUCTION_PROJECT_ID],
+        env: {
+          ...validEnv(PRODUCTION_PROJECT_ID, PRODUCTION_PROJECT_NUMBER),
+          ALLOWED_ORIGINS: `https://${stgId}.web.app`,
+        },
+        rootDir: dirs[1],
+        _internalSkipBundleScan: true,
+      });
+      assert.equal(stgInProd.ok, false);
+      assert.equal(stgInProd.errors.some((e) => /staging project identifier in production/.test(e)), true);
+
+      // Wrong project number rejected in production
+      const wrongProdNum = runPreflight({
+        argv: ['--env', 'production', '--project', PRODUCTION_PROJECT_ID],
+        env: {
+          ...validEnv(PRODUCTION_PROJECT_ID, '987654321098'),
+          ALLOWED_ORIGINS: `https://${PRODUCTION_PROJECT_ID}.web.app`,
+        },
+        rootDir: dirs[1],
+        _internalSkipBundleScan: true,
+      });
+      assert.equal(wrongProdNum.ok, false);
+      assert.equal(wrongProdNum.errors.some((e) => /must match the production project number/.test(e)), true);
+      assert.equal(wrongProdNum.errors.some((e) => /VITE_FIREBASE_APP_ID project number must match/.test(e)), true);
+
+      // Shared / production Hosting site ID rejected in staging target
+      const badTarget = runPreflight({
+        argv: ['--env', 'staging', '--project', stgId],
+        env: { ...validEnv(stgId, '987654321098'), ALLOWED_ORIGINS: `https://${stgId}.web.app` },
+        rootDir: dirs[2],
+        _internalSkipBundleScan: true,
+      });
+      assert.equal(badTarget.ok, false);
+      assert.equal(badTarget.errors.some((e) => /must not reference the production site ID/.test(e)), true);
+      assert.equal(badTarget.errors.some((e) => /must not share the same site ID/.test(e)), true);
+      assert.equal(badTarget.errors.some((e) => /hosting must not define a "staging" target/.test(e)), true);
+
+      // Bad SPA rewrite, placeholder CSP, bad Functions config, and invalid indexes all rejected
+      const badCfg = runPreflight({
+        argv: ['--env', 'staging', '--project', stgId],
+        env: { ...validEnv(stgId, '987654321098'), ALLOWED_ORIGINS: `https://${stgId}.web.app` },
+        rootDir: dirs[3],
+        _internalSkipBundleScan: true,
+      });
+      assert.equal(badCfg.ok, false);
+      assert.equal(badCfg.errors.some((e) => /SPA rewrite/.test(e)), true);
+      assert.equal(badCfg.errors.some((e) => /placeholder origin token/.test(e)), true);
+      assert.equal(badCfg.errors.some((e) => /functions\.ignore must exclude "node_modules"/.test(e)), true);
+      assert.equal(badCfg.errors.some((e) => /must pin Cloud Functions region to "asia-south1"/.test(e)), true);
+      assert.equal(badCfg.errors.some((e) => /must set cors: false/.test(e)), true);
+      assert.equal(badCfg.errors.some((e) => /invalid queryScope/.test(e)), true);
+      assert.equal(badCfg.errors.some((e) => /fieldOverrides must be an array/.test(e)), true);
+
+      // Real repository must fail closed for staging (no invented alias/site/API)
+      const realStg = runPreflight({
+        argv: ['--env', 'staging', '--project', 'lifecare-staging-fake'],
+        env: validEnv('lifecare-staging-fake', '987654321098'),
+        _internalSkipBundleScan: true,
+      });
+      assert.equal(realStg.ok, false);
+      assert.equal(realStg.errors.some((e) => /Missing "staging" alias in \.firebaserc/.test(e)), true);
+      assert.equal(realStg.errors.some((e) => /placeholder origin token/.test(e)), true);
+    } finally {
+      for (const d of dirs) {
         fs.rmSync(d, { recursive: true, force: true });
       }
     }

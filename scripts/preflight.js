@@ -93,6 +93,14 @@ function containsProdProjectNumber(value) {
   return String(value || '').includes(PRODUCTION_PROJECT_NUMBER);
 }
 
+function containsStagingReference(value, stagingProjectId = '') {
+  const lower = String(value || '').toLowerCase();
+  if (stagingProjectId && lower.includes(String(stagingProjectId).toLowerCase())) {
+    return true;
+  }
+  return lower.includes('lifecare-staging');
+}
+
 function parseArgs(argv) {
   const parsed = { env: '', project: '', errors: [] };
   const seen = new Set();
@@ -307,7 +315,7 @@ function validateProjectBoundHostname(
 function validateValueSafety(
   key,
   val,
-  { envName, label = key, allowGoogleApiKey = false },
+  { envName, label = key, allowGoogleApiKey = false, stagingProjectId = '' },
 ) {
   const errors = [];
   if (typeof val !== 'string' || !val) return errors;
@@ -327,6 +335,9 @@ function validateValueSafety(
     if (containsProdProjectNumber(val)) {
       errors.push(`${label} must not reference the production project number in staging.`);
     }
+  }
+  if (envName === 'production' && containsStagingReference(val, stagingProjectId)) {
+    errors.push(`${label} must not reference a staging project identifier in production.`);
   }
   return errors;
 }
@@ -457,10 +468,234 @@ const CSP_NO_UNSAFE_EVAL_DIRECTIVES = new Set([
 
 const CSP_ALT_CATCH_ALL_SOURCES = new Set(['/**', '**/*']);
 
-function validateHostingCsp(firebaseConfig, { envName, apiOrigin }) {
+function resolveHostingConfig(
+  firebaseConfig,
+  { envName, projectId, rcTargets, stagingProjectId = '' },
+) {
   const errors = [];
-  const headerGroups = Array.isArray(firebaseConfig?.hosting?.headers)
-    ? firebaseConfig.hosting.headers
+  const rawHosting = firebaseConfig?.hosting;
+
+  if (!Array.isArray(rawHosting)) {
+    return {
+      hostingConfig: rawHosting && typeof rawHosting === 'object' ? rawHosting : null,
+      errors,
+    };
+  }
+
+  const seenTargets = new Set();
+  let selected = null;
+  for (const entry of rawHosting) {
+    const targetName = typeof entry?.target === 'string' ? entry.target.trim() : '';
+    if (!targetName) {
+      errors.push('Every firebase.json hosting target entry must declare a non-empty "target" name.');
+      continue;
+    }
+    if (seenTargets.has(targetName)) {
+      errors.push(`firebase.json hosting defines duplicate target "${targetName}".`);
+      continue;
+    }
+    seenTargets.add(targetName);
+    if (targetName === envName) {
+      selected = entry;
+    }
+  }
+
+  if (!selected) {
+    errors.push(`firebase.json hosting targets must define an explicit "${envName}" target.`);
+    return { hostingConfig: null, errors };
+  }
+
+  const rewrites = Array.isArray(selected.rewrites) ? selected.rewrites : [];
+  const hasSpaRewrite = rewrites.some(
+    (r) =>
+      String(r?.source || '').trim() === '**' &&
+      String(r?.destination || '').trim() === '/index.html',
+  );
+  if (!hasSpaRewrite) {
+    errors.push(
+      `firebase.json hosting target "${envName}" must define SPA rewrite "**" -> "/index.html".`,
+    );
+  }
+
+  const targetsObj = rcTargets && typeof rcTargets === 'object' ? rcTargets : {};
+  if (targetsObj[PRODUCTION_PROJECT_ID]?.hosting?.staging) {
+    errors.push(
+      `.firebaserc targets."${PRODUCTION_PROJECT_ID}".hosting must not define a "staging" target.`,
+    );
+  }
+  const prodTargets =
+    targetsObj[PRODUCTION_PROJECT_ID]?.hosting?.production;
+  const stgProjectKey =
+    envName === 'staging' ? projectId : stagingProjectId;
+  const stgTargets = stgProjectKey
+    ? targetsObj[stgProjectKey]?.hosting?.staging
+    : null;
+  const activeTargets = targetsObj[projectId]?.hosting?.[envName];
+
+  if (!Array.isArray(activeTargets) || activeTargets.length === 0) {
+    errors.push(
+      `Missing .firebaserc targets."${projectId}".hosting."${envName}" mapping for Hosting target "${envName}".`,
+    );
+  } else {
+    for (const rawSite of activeTargets) {
+      const siteId = typeof rawSite === 'string' ? rawSite.trim() : '';
+      if (!siteId || isPlaceholder(siteId)) {
+        errors.push(
+          `.firebaserc hosting target "${envName}" contains an empty or placeholder site ID.`,
+        );
+        continue;
+      }
+      if (/^demo-/i.test(siteId)) {
+        errors.push(
+          `.firebaserc hosting target "${envName}" must not use a "demo-" site ID.`,
+        );
+      }
+      if (envName === 'staging' && (containsProdProjectId(siteId) || containsProdProjectNumber(siteId))) {
+        errors.push(
+          `.firebaserc hosting target "staging" must not reference the production site ID.`,
+        );
+      }
+      if (envName === 'production' && containsStagingReference(siteId, stagingProjectId)) {
+        errors.push(
+          `.firebaserc hosting target "production" must not reference a staging site ID.`,
+        );
+      }
+    }
+  }
+
+  if (Array.isArray(prodTargets) && Array.isArray(stgTargets)) {
+    const prodSet = new Set(prodTargets.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean));
+    for (const s of stgTargets) {
+      const lower = String(s || '').trim().toLowerCase();
+      if (lower && prodSet.has(lower)) {
+        errors.push(
+          '.firebaserc staging and production Hosting targets must not share the same site ID.',
+        );
+      }
+    }
+  }
+
+  return { hostingConfig: selected, errors };
+}
+
+function validateFirestoreIndexes(idx) {
+  const errors = [];
+  if (!Array.isArray(idx?.indexes) || idx.indexes.length === 0) {
+    errors.push('firestore.indexes.json must contain composite index definitions.');
+    return errors;
+  }
+
+  const validScopes = new Set(['COLLECTION', 'COLLECTION_GROUP']);
+  const validOrders = new Set(['ASCENDING', 'DESCENDING']);
+  const validArrayConfigs = new Set(['CONTAINS']);
+
+  for (let i = 0; i < idx.indexes.length; i += 1) {
+    const entry = idx.indexes[i];
+    if (!entry || typeof entry !== 'object') {
+      errors.push(`firestore.indexes.json indexes[${i}] must be an object.`);
+      continue;
+    }
+    if (typeof entry.collectionGroup !== 'string' || !entry.collectionGroup.trim()) {
+      errors.push(`firestore.indexes.json indexes[${i}] is missing collectionGroup.`);
+    }
+    if (!validScopes.has(entry.queryScope)) {
+      errors.push(`firestore.indexes.json indexes[${i}] has invalid queryScope.`);
+    }
+    if (!Array.isArray(entry.fields) || entry.fields.length === 0) {
+      errors.push(`firestore.indexes.json indexes[${i}] must define non-empty fields.`);
+      continue;
+    }
+    for (let j = 0; j < entry.fields.length; j += 1) {
+      const f = entry.fields[j];
+      if (!f || typeof f.fieldPath !== 'string' || !f.fieldPath.trim()) {
+        errors.push(`firestore.indexes.json indexes[${i}].fields[${j}] is missing fieldPath.`);
+        continue;
+      }
+      const hasOrder = typeof f.order === 'string' && validOrders.has(f.order);
+      const hasArray = typeof f.arrayConfig === 'string' && validArrayConfigs.has(f.arrayConfig);
+      if (!hasOrder && !hasArray) {
+        errors.push(`firestore.indexes.json indexes[${i}].fields[${j}] must specify valid order or arrayConfig.`);
+      }
+    }
+  }
+
+  if (idx.fieldOverrides !== undefined) {
+    if (!Array.isArray(idx.fieldOverrides)) {
+      errors.push('firestore.indexes.json fieldOverrides must be an array when present.');
+    } else {
+      for (let i = 0; i < idx.fieldOverrides.length; i += 1) {
+        const ov = idx.fieldOverrides[i];
+        if (
+          !ov ||
+          typeof ov !== 'object' ||
+          typeof ov.collectionGroup !== 'string' ||
+          !ov.collectionGroup.trim() ||
+          typeof ov.fieldPath !== 'string' ||
+          !ov.fieldPath.trim()
+        ) {
+          errors.push(`firestore.indexes.json fieldOverrides[${i}] must define collectionGroup and fieldPath.`);
+        }
+        if (ov && ov.ttl !== undefined && typeof ov.ttl !== 'boolean') {
+          errors.push(`firestore.indexes.json fieldOverrides[${i}].ttl must be a boolean.`);
+        }
+      }
+    }
+  }
+
+  return errors;
+}
+
+function validateFunctionsConfig(firebaseConfig, rootDir) {
+  const errors = [];
+  const fnEntry = Array.isArray(firebaseConfig?.functions)
+    ? firebaseConfig.functions[0]
+    : firebaseConfig?.functions;
+  if (!fnEntry || typeof fnEntry !== 'object') {
+    errors.push('firebase.json must define a functions configuration entry.');
+    return errors;
+  }
+  if (fnEntry.source !== 'functions') {
+    errors.push('firebase.json functions.source must be "functions".');
+  }
+  const ignored = Array.isArray(fnEntry.ignore) ? fnEntry.ignore : [];
+  for (const requiredIgnore of ['node_modules', 'test', 'scripts']) {
+    if (!ignored.includes(requiredIgnore)) {
+      errors.push(`firebase.json functions.ignore must exclude "${requiredIgnore}".`);
+    }
+  }
+
+  const indexPath = path.join(rootDir, 'functions', 'index.js');
+  if (fs.existsSync(indexPath)) {
+    const rawSrc = fs.readFileSync(indexPath, 'utf8');
+    // Strip block and line comments so commented-out region/cors settings cannot pass.
+    const src = rawSrc
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\r\n]*/g, '');
+    if (!new RegExp(`region\\s*:\\s*['"]${EXPECTED_FUNCTIONS_REGION}['"]`).test(src)) {
+      errors.push(
+        `functions/index.js must pin Cloud Functions region to "${EXPECTED_FUNCTIONS_REGION}".`,
+      );
+    }
+    if (!/cors\s*:\s*false\b/.test(src)) {
+      errors.push(
+        'functions/index.js must set cors: false so Express environment-aware CORS is enforced.',
+      );
+    }
+  }
+
+  return errors;
+}
+
+function validateHostingCsp(
+  firebaseConfig,
+  { envName, apiOrigin, stagingProjectId = '' },
+) {
+  const errors = [];
+  const hostingSection = Array.isArray(firebaseConfig?.hosting)
+    ? firebaseConfig.hosting.find((entry) => entry?.target === envName) || null
+    : firebaseConfig?.hosting;
+  const headerGroups = Array.isArray(hostingSection?.headers)
+    ? hostingSection.headers
     : [];
 
   const allCspEntries = [];
@@ -557,6 +792,14 @@ function validateHostingCsp(firebaseConfig, { envName, apiOrigin }) {
               `firebase.json Hosting CSP ${dirName} (${entry.label}) must not permit production API origins during staging preflight.`,
             );
           }
+          if (
+            envName === 'production' &&
+            containsStagingReference(tok, stagingProjectId)
+          ) {
+            errors.push(
+              `firebase.json Hosting CSP ${dirName} (${entry.label}) must not permit staging origins during production preflight.`,
+            );
+          }
 
           if (lowerTok.startsWith('http://') || lowerTok.startsWith('ws://')) {
             errors.push(
@@ -622,6 +865,12 @@ function validateHostingCsp(firebaseConfig, { envName, apiOrigin }) {
         }
         if (tok.includes('*')) {
           // Wildcard error already reported above.
+          continue;
+        }
+        if (isPlaceholder(tok)) {
+          errors.push(
+            `firebase.json Hosting CSP connect-src (${entry.label}) contains a placeholder origin token and must be replaced with the real deployed HTTPS API origin.`,
+          );
           continue;
         }
         let parsed;
@@ -695,13 +944,19 @@ function validatePrivateKeyPem(rawPrivateKey) {
   return null;
 }
 
-function validateServiceAccountEmail(gacEmail, { envName, projectId, gacProject, expectedSenderId }) {
+function validateServiceAccountEmail(
+  gacEmail,
+  { envName, projectId, gacProject, expectedSenderId, stagingProjectId = '' },
+) {
   if (!gacEmail) {
     return 'GOOGLE_APPLICATION_CREDENTIALS is missing a valid client_email.';
   }
   const lowerEmail = gacEmail.toLowerCase();
   if (envName === 'staging' && containsProdProjectId(lowerEmail)) {
     return 'GOOGLE_APPLICATION_CREDENTIALS client_email references the production project in staging.';
+  }
+  if (envName === 'production' && containsStagingReference(lowerEmail, stagingProjectId)) {
+    return 'GOOGLE_APPLICATION_CREDENTIALS client_email references a staging project in production.';
   }
 
   const userManaged = SA_USER_MANAGED_EMAIL_RE.exec(lowerEmail);
@@ -783,7 +1038,7 @@ function resolveRealPathSafe(targetPath) {
 
 function inspectGoogleAppCredentials(
   gacPath,
-  { envName, projectId, hasValidProjectShape, expectedSenderId = '', rootDir },
+  { envName, projectId, hasValidProjectShape, expectedSenderId = '', stagingProjectId = '', rootDir },
 ) {
   const errors = [];
   let resolvedGac;
@@ -870,6 +1125,10 @@ function inspectGoogleAppCredentials(
     errors.push(
       'GOOGLE_APPLICATION_CREDENTIALS references the production project and is forbidden in staging.',
     );
+  } else if (envName === 'production' && containsStagingReference(gacProject, stagingProjectId)) {
+    errors.push(
+      'GOOGLE_APPLICATION_CREDENTIALS references a staging project and is forbidden in production.',
+    );
   } else if (hasValidProjectShape && gacProject !== projectId) {
     errors.push(
       `GOOGLE_APPLICATION_CREDENTIALS project_id does not match --project (${projectId}).`,
@@ -881,6 +1140,7 @@ function inspectGoogleAppCredentials(
     projectId: hasValidProjectShape ? projectId : '',
     gacProject,
     expectedSenderId,
+    stagingProjectId,
   });
   if (emailErr) {
     errors.push(emailErr);
@@ -932,8 +1192,11 @@ function runPreflight({
     );
   }
 
-  // Parse .firebaserc early so known project IDs can be validated alongside functions/.env.* files.
+  // Parse .firebaserc early so known project IDs and Hosting targets can be validated.
   const knownRcProjects = new Set();
+  let stagingAlias = '';
+  let productionAlias = '';
+  let rcTargets = null;
   const rcPath = path.join(rootDir, '.firebaserc');
   if (!fs.existsSync(rcPath)) {
     if (args.env === 'staging') {
@@ -943,12 +1206,14 @@ function runPreflight({
     try {
       const rc = JSON.parse(fs.readFileSync(rcPath, 'utf8'));
       const projectEntries = rc?.projects && typeof rc.projects === 'object' ? rc.projects : {};
+      rcTargets = rc?.targets && typeof rc.targets === 'object' ? rc.targets : null;
       for (const projId of Object.values(projectEntries)) {
         if (typeof projId === 'string' && projId.trim()) {
           knownRcProjects.add(projId.trim());
         }
       }
-      const stagingAlias = typeof projectEntries.staging === 'string' ? projectEntries.staging.trim() : '';
+      stagingAlias = typeof projectEntries.staging === 'string' ? projectEntries.staging.trim() : '';
+      productionAlias = typeof projectEntries.production === 'string' ? projectEntries.production.trim() : '';
       const defaultAlias = typeof projectEntries.default === 'string' ? projectEntries.default.trim() : '';
       if (stagingAlias === PRODUCTION_PROJECT_ID) {
         errors.push(
@@ -958,6 +1223,16 @@ function runPreflight({
       if (stagingAlias && /^demo-/i.test(stagingAlias)) {
         errors.push(
           '.firebaserc "staging" alias must NOT use a "demo-" emulator project ID.',
+        );
+      }
+      if (productionAlias && productionAlias !== PRODUCTION_PROJECT_ID) {
+        errors.push(
+          `.firebaserc "production" alias (${productionAlias}) must match production (${PRODUCTION_PROJECT_ID}).`,
+        );
+      }
+      if (stagingAlias && productionAlias && stagingAlias === productionAlias) {
+        errors.push(
+          '.firebaserc "staging" and "production" aliases must not point to the same project.',
         );
       }
       if (args.env === 'staging') {
@@ -1045,6 +1320,11 @@ function runPreflight({
               );
             }
           }
+          if (args.env === 'production' && containsStagingReference(v, stagingAlias)) {
+            errors.push(
+              `functions/.env.${args.project}:${k} must not reference a staging project identifier in production.`,
+            );
+          }
           continue;
         }
         errors.push(
@@ -1052,6 +1332,7 @@ function runPreflight({
             envName: args.env,
             label: `functions/.env.${args.project}:${k}`,
             allowGoogleApiKey: false,
+            stagingProjectId: stagingAlias,
           }),
         );
       }
@@ -1088,6 +1369,7 @@ function runPreflight({
       ...validateValueSafety(key, val, {
         envName: args.env,
         allowGoogleApiKey: key === 'VITE_FIREBASE_API_KEY',
+        stagingProjectId: stagingAlias,
       }),
     );
   }
@@ -1104,6 +1386,7 @@ function runPreflight({
         ...validateValueSafety(key, procVal, {
           envName: args.env,
           allowGoogleApiKey: false,
+          stagingProjectId: stagingAlias,
         }),
       );
     }
@@ -1123,10 +1406,14 @@ function runPreflight({
 
   const customAuthDomainOptIn = (env.ALLOWED_CUSTOM_AUTH_DOMAIN || '').trim();
   if (customAuthDomainOptIn) {
+    if (isPlaceholder(customAuthDomainOptIn)) {
+      errors.push('Placeholder value detected in env var: ALLOWED_CUSTOM_AUTH_DOMAIN');
+    }
     errors.push(
       ...validateValueSafety('ALLOWED_CUSTOM_AUTH_DOMAIN', customAuthDomainOptIn, {
         envName: args.env,
         allowGoogleApiKey: false,
+        stagingProjectId: stagingAlias,
       }),
     );
     const customErr = validateStrictHostname(
@@ -1179,6 +1466,15 @@ function runPreflight({
   let appIdProjectNumber = null;
   if (senderId && !isPlaceholder(senderId) && !/^\d{6,15}$/.test(senderId)) {
     errors.push('VITE_FIREBASE_MESSAGING_SENDER_ID must be a numeric project number.');
+  } else if (
+    args.env === 'production' &&
+    senderId &&
+    !isPlaceholder(senderId) &&
+    senderId !== PRODUCTION_PROJECT_NUMBER
+  ) {
+    errors.push(
+      `VITE_FIREBASE_MESSAGING_SENDER_ID must match the production project number (${PRODUCTION_PROJECT_NUMBER}).`,
+    );
   }
   if (appId && !isPlaceholder(appId)) {
     const appMatch = /^1:(\d{6,15}):web:[a-f0-9]+$/i.exec(appId);
@@ -1189,6 +1485,11 @@ function runPreflight({
       if (args.env === 'staging' && appIdProjectNumber === PRODUCTION_PROJECT_NUMBER) {
         errors.push(
           'VITE_FIREBASE_APP_ID belongs to the production Firebase project and is forbidden in staging.',
+        );
+      }
+      if (args.env === 'production' && appIdProjectNumber !== PRODUCTION_PROJECT_NUMBER) {
+        errors.push(
+          `VITE_FIREBASE_APP_ID project number must match the production project (${PRODUCTION_PROJECT_NUMBER}).`,
         );
       }
       if (
@@ -1376,29 +1677,39 @@ function runPreflight({
         projectId: args.project,
         hasValidProjectShape,
         expectedSenderId: senderId,
+        stagingProjectId: stagingAlias,
         rootDir,
       }),
     );
   }
 
-  // Validate firebase.json, Hosting CSP isolation, and firestore.indexes.json structure.
+  // Validate firebase.json, Hosting targets/CSP isolation, Functions config, and firestore.indexes.json structure.
   const firebaseJsonPath = path.join(rootDir, 'firebase.json');
   const indexesJsonPath = path.join(rootDir, 'firestore.indexes.json');
   try {
     const fb = JSON.parse(fs.readFileSync(firebaseJsonPath, 'utf8'));
-    if (fb?.hosting?.public !== 'frontend/dist') {
+    const hostingResolved = resolveHostingConfig(fb, {
+      envName: args.env,
+      projectId: args.project,
+      rcTargets,
+      stagingProjectId: stagingAlias,
+    });
+    errors.push(...hostingResolved.errors);
+    if (hostingResolved.hostingConfig && hostingResolved.hostingConfig.public !== 'frontend/dist') {
+      errors.push('firebase.json hosting.public must be "frontend/dist".');
+    } else if (!hostingResolved.hostingConfig && !Array.isArray(fb?.hosting)) {
       errors.push('firebase.json hosting.public must be "frontend/dist".');
     }
-    const fnEntry = Array.isArray(fb?.functions) ? fb.functions[0] : fb?.functions;
-    const ignored = Array.isArray(fnEntry?.ignore) ? fnEntry.ignore : [];
-    if (!ignored.includes('scripts')) {
-      errors.push('firebase.json functions.ignore must exclude "scripts".');
-    }
+    errors.push(...validateFunctionsConfig(fb, rootDir));
     if (!fb?.firestore?.rules || !fb?.firestore?.indexes) {
       errors.push('firebase.json must declare firestore.rules and firestore.indexes.');
     }
     errors.push(
-      ...validateHostingCsp(fb, { envName: args.env, apiOrigin }),
+      ...validateHostingCsp(fb, {
+        envName: args.env,
+        apiOrigin,
+        stagingProjectId: stagingAlias,
+      }),
     );
   } catch (err) {
     errors.push(`Unable to parse firebase.json: ${err.message}`);
@@ -1406,9 +1717,7 @@ function runPreflight({
 
   try {
     const idx = JSON.parse(fs.readFileSync(indexesJsonPath, 'utf8'));
-    if (!Array.isArray(idx?.indexes) || idx.indexes.length === 0) {
-      errors.push('firestore.indexes.json must contain composite index definitions.');
-    }
+    errors.push(...validateFirestoreIndexes(idx));
   } catch (err) {
     errors.push(`Unable to parse firestore.indexes.json: ${err.message}`);
   }
@@ -1472,6 +1781,9 @@ module.exports = {
   validateAllowedOriginsValue,
   validateProjectBoundHostname,
   validateHostingCsp,
+  resolveHostingConfig,
+  validateFirestoreIndexes,
+  validateFunctionsConfig,
   validatePrivateKeyPem,
   validateServiceAccountEmail,
   normalizePathForCompare,
